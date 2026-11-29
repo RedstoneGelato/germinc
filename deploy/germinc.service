@@ -11,6 +11,8 @@ StartLimitIntervalSec=0
 Type=simple
 User=USER
 WorkingDirectory=CODE_DIR
+# as root, once per boot: git pull, reboot if the code changed (- : a failure never stops the robot starting)
+ExecStartPre=-+/bin/bash CODE_DIR/deploy/update_on_boot.sh
 ExecStart=VENV_PYTHON -u CODE_DIR/SCRIPT
 # run the STOP script whenever the program ends, however it ended: the motor drivers may keep the last speed
 ExecStopPost=VENV_PYTHON CODE_DIR/STOP_SCRIPT

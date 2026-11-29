@@ -59,7 +59,7 @@ Motor = namedtuple("Motor", "i2c_address elec_angle_offset sincos_centre")
 
 class AttackRobot:               # the striker (main_attack.py)
     ROBOT_ID = 1                 # comms id: must differ between the two robots
-    DRIVE_MOTORS = [             # order = wheels at 45, 135, 225, 315 deg (front-right, front-left, back-left, back-right)
+    DRIVE_MOTORS = [             # order: front-left, back-left, back-right, front-right (pushes at 45/135/225/315 deg)
         Motor(25, 1352943616, 1239),
         Motor(26, 1562013184, 1257),
         Motor(28, 1790344448, 1226),
