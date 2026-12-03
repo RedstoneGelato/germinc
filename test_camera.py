@@ -21,7 +21,9 @@ import picamera2
  
  
 CAPTURE_SIZE = (640, 480)
-ROTATION = cv2.ROTATE_90_CLOCKWISE
+ROTATIONS = {"NONE": None, "90_CLOCKWISE": cv2.ROTATE_90_CLOCKWISE,
+             "90_COUNTERCLOCKWISE": cv2.ROTATE_90_COUNTERCLOCKWISE, "180": cv2.ROTATE_180}
+DEFAULT_ROTATION = "90_CLOCKWISE"
  
 HERE = os.path.dirname(os.path.abspath(__file__))
 CALIB_FILE = os.path.join(HERE, "fisheye_calib.npz")
@@ -92,6 +94,7 @@ class Config:
         self.undistort = dict(DEFAULT_UNDISTORT)
         self.yaw = dict(DEFAULT_YAW)
         self.robot = None
+        self.rotation = DEFAULT_ROTATION
         self.mask = None
         self.crop = dict(DEFAULT_CROP)
         self.seen_ver = 0
@@ -122,6 +125,8 @@ class Config:
                         "offset": float(y["offset"]), "manual": max(-180.0, min(float(y["manual"]), 180.0))}
             r = d.get("robot")
             self.robot = [float(r[0]), float(r[1])] if r else None
+            if d.get("rotation") in ROTATIONS:
+                self.rotation = d["rotation"]
             if d.get("ignore_mask"):
                 self.mask = mask_from_png(base64.b64decode(d["ignore_mask"]))
             self.crop = self._clamp_crop({**DEFAULT_CROP, **d.get("mirror_crop", {})})
@@ -136,7 +141,8 @@ class Config:
     def save(self):
         with self.lock:
             data = {"hsv": self.hsv, "camera": self.camera, "undistort": self.undistort,
-                    "yaw": self.yaw, "robot": self.robot, "radial": self.radial, "mirror_crop": self.crop,
+                    "yaw": self.yaw, "robot": self.robot, "rotation": self.rotation, "radial": self.radial,
+                    "mirror_crop": self.crop,
                     "ignore_mask": None if self.mask is None else mask_b64(self.mask)}
         tmp = SETTINGS_FILE + ".tmp"
         with open(tmp, "w") as f:
@@ -389,6 +395,11 @@ def shade_unseen(img, unseen):
     return img
  
  
+def rotate(img, name):
+    code = ROTATIONS[name]
+    return img if code is None else cv2.rotate(img, code)
+
+
 def rotate_point(pt, size, code):
     x, y = pt
     w, h = size
@@ -596,17 +607,17 @@ CAM = None
 _SEEN_CACHE = {"key": None, "mask": None}
  
  
-def seen_in_robot_frame(kind):
+def seen_in_robot_frame(kind, rot):
     ver, seen = CFG.seen_raw()
     maps = {"topdown": P.topdown, "undistort": P.und}.get(kind)
-    key = (ver, kind, id(maps))
+    key = (ver, kind, id(maps), rot)
     if _SEEN_CACHE["key"] != key:
         out = None
         if seen is not None:
             if maps is not None:
                 seen = cv2.remap(seen, maps[0], maps[1], cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT,
                                  borderValue=0)
-            out = cv2.rotate(seen, ROTATION)
+            out = rotate(seen, rot)
         _SEEN_CACHE.update(key=key, mask=out)
     return _SEEN_CACHE["mask"]
  
@@ -633,7 +644,8 @@ def capture_loop(cam):
             base, kind = und, "undistort"
         else:
             base, kind = raw, "raw"
-        robot_frame = cv2.rotate(base, ROTATION)
+        rot = CFG.rotation
+        robot_frame = rotate(base, rot)
  
         rh, rw = robot_frame.shape[:2]
         rcfg = CFG.robot
@@ -641,9 +653,9 @@ def capture_loop(cam):
             centre = (rw / 2.0, rh / 2.0)
         else:
             bx, by = robot_base_point(base.shape, rcfg)
-            centre = rotate_point((bx, by), (base.shape[1], base.shape[0]), ROTATION)
+            centre = rotate_point((bx, by), (base.shape[1], base.shape[0]), ROTATIONS[rot])
  
-        seen = seen_in_robot_frame(kind)
+        seen = seen_in_robot_frame(kind, rot)
         masks_r = compute_masks(robot_frame, CFG.arrays, seen)
  
         ycfg = CFG.yaw
@@ -1013,6 +1025,16 @@ def api_crop(body):
     return {"ok": True, "crop": crop}
  
  
+def api_rotation(body):
+    name = body.get("rotation")
+    if name not in ROTATIONS:
+        return {"ok": False, "msg": f"Unknown rotation {name!r}."}
+    with CFG.lock:
+        CFG.rotation = name
+    CFG.save()
+    return {"ok": True, "msg": f"Camera rotation set to {name}. Export again so the robot uses it."}
+
+
 def api_robot(body):
     if body.get("reset"):
         CFG.set_robot(None)
@@ -1148,10 +1170,6 @@ def radial_rings(img, robot_centre_xy):
     return img
  
  
-ROTATION_NAMES = {cv2.ROTATE_90_CLOCKWISE: "90_CLOCKWISE", cv2.ROTATE_180: "180",
-                  cv2.ROTATE_90_COUNTERCLOCKWISE: "90_COUNTERCLOCKWISE"}
- 
- 
 def build_export():
     with CFG.lock:
         hsv = copy.deepcopy(CFG.hsv)
@@ -1159,6 +1177,7 @@ def build_export():
         und = dict(CFG.undistort)
         yaw = dict(CFG.yaw)
         robot = CFG.robot
+        rotation = CFG.rotation
         radial = dict(CFG.radial)
         mask = CFG.mask
         crop = dict(CFG.crop)
@@ -1168,7 +1187,7 @@ def build_export():
         "version": 1,
         "generated": datetime.datetime.now().isoformat(timespec="seconds"),
         "capture_size": list(CAPTURE_SIZE),
-        "rotation": ROTATION_NAMES[ROTATION],
+        "rotation": rotation,
         "camera": {**cam, "controls": controls},
         "hsv": hsv,
         "detection": {"ignore_cm": None, "ignore_box": None,
@@ -1280,6 +1299,10 @@ PAGE = r"""<!doctype html>
   <div class="row"><span class="n">Manual yaw</span><input type="range" id="yaw_man" min="-180" max="180" step="1"><output id="yaw_o"></output></div>
   <button class="a" onclick="post('/api/heading/zero')">Current heading = forward</button><br>
   <div class="dim">Check the sign: turn the robot by hand. In the Detect tab the field should stay still while the green arrow (robot front) turns. If the field spins instead, tick Invert, then press 'Current heading = forward' again.</div>
+  <div class="row"><span class="n">Camera turn</span><select id="rot">
+   <option value="NONE">0 (none)</option><option value="90_CLOCKWISE">90 clockwise</option>
+   <option value="90_COUNTERCLOCKWISE">90 counterclockwise</option><option value="180">180</option></select></div>
+  <div class="dim">Turns the picture so the robot's front points up in the Detect tab. Raw, Undistorted and Top-down are not turned.</div>
   <button class="a" onclick="pickRobotCentre()">Set robot centre (click Top-down)</button>
   <button class="a" onclick="post('/api/robot',{reset:true})">Reset centre</button>
  </details>
@@ -1351,11 +1374,11 @@ PAGE = r"""<!doctype html>
 const MODES=[['masks','Masks'],['detect','Detect'],['raw','Raw'],['calib','Calibrate'],['undistorted','Undistorted'],['topdown','Top-down']];
 const HINTS={
  masks:'Annotated frame (top-left) + one mask per colour. Tune the HSV sliders on the right and watch the masks change.',
- detect:'Final frame after ROTATION (and yaw alignment if on) with goal detection - what the robot code sees. Green cross = robot centre, green arrow = robot front.',
+ detect:'Final frame after the camera turn (and yaw alignment if on) with goal detection - what the robot code sees. Green cross = robot centre, green arrow = robot front.',
  raw:'Raw camera frame (not rotated). Red = painted ignore mask, cyan circle = mirror crop. Tick Brush on (Ignore mask panel) to paint here.',
  calib:'Live checkerboard detection. Coloured corners = detected; press Capture.',
  undistorted:'Fisheye-corrected frame (not rotated). Straight lines should look straight. Use the balance / zoom-out sliders to keep the edges.',
- topdown:'Bird\'s-eye view (before ROTATION), built directly from the raw fisheye image. Green cross = robot centre.'};
+ topdown:'Bird\'s-eye view (before the camera turn), built directly from the raw fisheye image. Green cross = robot centre.'};
 const SWATCH={blue:'#38f',yellow:'#fd2',white:'#fff',green:'#3b3',orange:'#f80'};
 const CH=[['H',0,179],['S',0,255],['V',0,255]];
 const CAMS=[['exposure_us','Exposure µs',100,33000,100,'ae'],['analogue_gain','Gain',1,16,0.1,'ae'],
@@ -1459,6 +1482,7 @@ async function camSend(p,save){
 function refreshYaw(){
   const y=cfg.yaw;$('yaw_en').checked=y.enabled;$('yaw_inv').checked=y.invert;
   $('yaw_man').value=y.manual;$('yaw_o').textContent=Math.round(y.manual)}
+$('rot').onchange=()=>post('/api/rotation',{rotation:$('rot').value});
 $('yaw_en').onchange=()=>sendYaw({enabled:$('yaw_en').checked},true);
 $('yaw_inv').onchange=()=>sendYaw({invert:$('yaw_inv').checked},true);
 $('yaw_man').oninput=()=>{$('yaw_o').textContent=$('yaw_man').value;sendYaw({manual:+$('yaw_man').value},false)};
@@ -1584,7 +1608,7 @@ let COLOURS_=[];
 (async()=>{
   cfg=await (await fetch('/api/settings')).json();
   COLOURS_=cfg.colours;
-  buildColours();buildHsv();buildCam();selectColour('blue');refreshCam();refreshYaw();refreshUnd();buildCrop();refreshCrop();
+  buildColours();buildHsv();buildCam();selectColour('blue');refreshCam();refreshYaw();refreshUnd();buildCrop();$('rot').value=cfg.rotation;refreshCrop();
   $('brush_o').textContent=$('brush').value;
   setMode('masks');loadMask();poll()})();
 </script></body></html>
@@ -1674,7 +1698,7 @@ class Handler(BaseHTTPRequestHandler):
             elif u.path == "/api/settings":
                 with CFG.lock:
                     self.send_json({"hsv": CFG.hsv, "camera": CFG.camera, "undistort": CFG.undistort,
-                                    "yaw": CFG.yaw, "robot": CFG.robot, "crop": CFG.crop,
+                                    "yaw": CFG.yaw, "robot": CFG.robot, "crop": CFG.crop, "rotation": CFG.rotation,
                                     "has_mask": CFG.mask is not None, "capture": list(CAPTURE_SIZE),
                                     "colours": COLOURS})
             elif u.path == "/api/export/download":
@@ -1781,6 +1805,8 @@ class Handler(BaseHTTPRequestHandler):
                 res = api_heading_zero()
             elif path == "/api/export":
                 res = api_export()
+            elif path == "/api/rotation":
+                res = api_rotation(body)
             elif path == "/api/robot":
                 res = api_robot(body)
             elif path == "/api/radial/add":
