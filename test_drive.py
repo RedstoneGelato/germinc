@@ -470,6 +470,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")     # the browser never shows an old copy of the page
         self.end_headers()
         self.wfile.write(body)
 
@@ -747,7 +748,7 @@ function showHeld() {
   $("dribbler").classList.toggle("on", dribblerOn);
   if (D.dribbler) $("dribbler").textContent = "Dribbler is " + (dribblerOn ? "ON" : "OFF") + " (R)";
   $("auto").classList.toggle("on", autoOn);
-  $("auto").textContent = "Autonomous is " + (autoOn ? "ON - press to stop" : "OFF") + " (T)";
+  if (D.auto) $("auto").textContent = "Autonomous is " + (autoOn ? "ON - press to stop" : "OFF") + " (T)";
 }
 function stopAll() { held.clear(); dribblerOn = false; autoOn = false; showHeld(); send(); }
 function toggleAuto() { autoOn = !autoOn && D.auto; held.clear(); showHeld(); send(); }
@@ -795,6 +796,7 @@ async function send() {
       auto: autoOn, attack: $("attack").value, auto_limit: $("limit").value / 100,
     });
     if (autoOn && !s.auto) { autoOn = false; showHeld(); }
+    if ((s.brain !== null) !== D.auto) location.reload();   // this page is from another run of test_drive
     if (s.brain) showBrain(s.brain);
     $("status").className = "";
     $("status").textContent = "wheel speeds sent: " + s.wheels.join(", ") +
@@ -840,7 +842,12 @@ if (D.problems.length) {
 }
 if (!D.dribbler) { $("dribbler").disabled = true; $("dribbler").textContent = "No dribbler on this robot"; }
 if (D.camera) keepLoading($("camera"), "/camera.jpg"); else $("cameraBox").hidden = true;
-if (D.auto) keepLoading($("field"), "/field.jpg"); else { $("field").hidden = true; $("autoBox").hidden = true; }
+if (D.auto) keepLoading($("field"), "/field.jpg");
+else {
+  $("field").hidden = true;
+  $("auto").disabled = true;
+  $("auto").textContent = D.problems.length ? "No autonomous mode (why: top of the page)" : "No autonomous mode (--fake)";
+}
 
 setInterval(send, 100);          // also the "I am still here" signal: the robot stops 0.3 s after the last one
 </script>
