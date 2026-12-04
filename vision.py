@@ -14,6 +14,9 @@ import robot_config as cfg
 
 COLOURS = ("blue", "yellow", "white", "green", "orange")
 BITS = {name: 1 << i for i, name in enumerate(COLOURS)}
+COLOUR_BITS = (1 << len(COLOURS)) - 1
+FAR_ORANGE_BIT = 1 << len(COLOURS)   # hsv "orange_far": counts as orange only beyond FAR_BALL_CM
+FAR_BALL_CM = 45.0                   # TUNE: cm from the robot centre where orange_far starts counting
 ROTATIONS = {"90_CLOCKWISE": cv2.ROTATE_90_CLOCKWISE, "180": cv2.ROTATE_180,
              "90_COUNTERCLOCKWISE": cv2.ROTATE_90_COUNTERCLOCKWISE, "NONE": None}
 QUARTER_TURNS = (cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE)
@@ -246,6 +249,8 @@ class RobotVision:
         self.seen = None if seen is None else self.warp.mask(seen)
         self.valid = self._valid_mask()
         self._far_keep = self._far_keep_mask()
+        self._far_orange = self._far_orange_mask(config["hsv"])
+        self._colour_bits = np.full(self.valid.shape, COLOUR_BITS, np.uint8)
         self._bit_planes = {name: np.full(self.valid.shape, BITS[name], np.uint8) for name in COLOURS}
 
     def _build_colour_tables(self, hsv):
@@ -254,6 +259,10 @@ class RobotVision:
             low, high = hsv[name]["lo"], hsv[name]["hi"]
             for channel in range(3):
                 self._luts[channel, int(low[channel]):int(high[channel]) + 1] |= BITS[name]
+        if "orange_far" in hsv:
+            low, high = hsv["orange_far"]["lo"], hsv["orange_far"]["hi"]
+            for channel in range(3):
+                self._luts[channel, int(low[channel]):int(high[channel]) + 1] |= FAR_ORANGE_BIT
 
     def _setup_geometry(self, config, seen):
         lens, topdown, radial = config.get("lens"), config.get("topdown"), config.get("radial")
@@ -346,6 +355,13 @@ class RobotVision:
             keep_bits |= BITS[name]
         return cv2.bitwise_and(far, keep_bits)
 
+    def _far_orange_mask(self, hsv):
+        if "orange_far" not in hsv:
+            return None
+        far = np.full(self.valid.shape, FAR_ORANGE_BIT, np.uint8)
+        cv2.circle(far, self.centre_px(), int(round(self.radius_px(FAR_BALL_CM))), 0, -1)
+        return far
+
     def apply_camera(self, cam):
         controls = dict(self.config["camera"]["controls"])
         if "ColourGains" in controls:
@@ -385,6 +401,9 @@ class RobotVision:
     def process(self, raw):
         x, y, w, h = self.warp.crop
         labels = self.warp.labels(self.classify(raw[y:y + h, x:x + w]))
+        if self._far_orange is not None:
+            far = cv2.threshold(cv2.bitwise_and(labels, self._far_orange), 0, BITS["orange"], cv2.THRESH_BINARY)[1]
+            labels = cv2.bitwise_or(cv2.bitwise_and(labels, self._colour_bits), far)
         x1, y1, x2, y2 = self.ignore_box
         labels[y1:y2, x1:x2] = 0
         if self.seen is not None:
@@ -831,6 +850,7 @@ def analyse_frame(rv, raw, t, compass):
 class VisionThread(threading.Thread):
     MAX_ERRORS = 10
     STARTUP_GRACE = 2.0
+    REPORT_EVERY = 5.0
 
     def __init__(self, compass, config_path=cfg.VISION_CONFIG, keep_frames=False, first_frame_id=0):
         super().__init__()
@@ -872,37 +892,96 @@ class VisionThread(threading.Thread):
         self.last_res = None
         self.fps = 0.0
         self.ready = False
+        self._new = threading.Condition()      # hands the newest camera picture to a free worker
+        self._todo = None
+        self._published_t = -math.inf
+        self._errors = 0
+        self._published = 0
+        self._stats = {"captured": 0, "dropped": 0, "analyse_s": 0.0, "analysed": 0, "exposure_us": None}
 
     def run(self):
-        frames, fps_start = 0, time.monotonic()
-        errors = 0
+        # analyse_frame is mostly OpenCV/numpy, which let other threads run, so two pictures can be worked on at once
+        for _ in range(max(1, cfg.VISION_WORKERS)):
+            threading.Thread(target=self._work, daemon=True).start()
+        report_t = time.monotonic()
         while self.running:
             try:
-                raw = self.cap.capture_array("main")
-                t = time.monotonic()
+                req = self.cap.capture_request()
+                try:
+                    raw = req.make_array("main")
+                    self._stats["exposure_us"] = req.get_metadata().get("ExposureTime")
+                finally:
+                    req.release()
+            except Exception as e:
+                if self.running:
+                    self._failed(e)
+                    time.sleep(0.05)
+                continue
+            with self._new:
+                if self._todo is not None:
+                    self._stats["dropped"] += 1
+                self._todo = (raw, time.monotonic())
+                self._new.notify()
+            self._stats["captured"] += 1
+            now = time.monotonic()
+            if now - report_t >= self.REPORT_EVERY:
+                self._report(now - report_t)
+                report_t = now
+        self._wake_workers()
+
+    def _work(self):
+        while True:
+            with self._new:
+                self._new.wait_for(lambda: self._todo is not None or not self.running)
+                if not self.running:
+                    return
+                raw, t = self._todo
+                self._todo = None
+            start = time.perf_counter()
+            try:
                 det, res = analyse_frame(self.rv, raw, t, self.compass())
             except Exception as e:
-                if not self.running:
-                    break
-                errors += 1
-                if errors == 1:
-                    print(f"[vision] frame failed: {e!r}")
-                if errors >= self.MAX_ERRORS:
-                    print(f"[vision] {errors} frames failed in a row - stopping the camera thread")
-                    break
-                time.sleep(0.05)
+                self._failed(e)
                 continue
-            errors = 0
+            self._stats["analyse_s"] += time.perf_counter() - start
+            self._stats["analysed"] += 1
+            self._errors = 0
             with self.cond:
+                if t <= self._published_t:      # another worker already handed out a newer picture
+                    continue
+                self._published_t = t
                 self.detections = det
                 self.last_res = res if self.keep_frames else None
                 self.frame_id += 1
                 self.cond.notify_all()
-            self.last_frame_t = t
-            self.ready = True
-            frames += 1
-            if t - fps_start >= 1.0:
-                self.fps, frames, fps_start = frames / (t - fps_start), 0, t
+                self.last_frame_t = t
+                self.ready = True
+                self._published += 1
+
+    def _failed(self, e):
+        self._errors += 1
+        if self._errors == 1:
+            print(f"[vision] frame failed: {e!r}")
+        if self._errors >= self.MAX_ERRORS and self.running:
+            print(f"[vision] {self._errors} frames failed in a row - stopping the camera thread")
+            self.running = False
+            self._wake_workers()
+
+    def _wake_workers(self):
+        with self._new:
+            self._new.notify_all()
+
+    def _report(self, seconds):
+        st = self._stats
+        with self.cond:
+            published, self._published = self._published, 0
+        self.fps = published / seconds
+        busy_ms = 1000 * st["analyse_s"] / max(st["analysed"], 1)
+        # camera fps well above vision fps = the Pi is the limit; camera fps low = exposure or sensor mode is
+        print(f"[vision] camera {st['captured'] / seconds:.0f} fps, vision {self.fps:.0f} fps, "
+              f"{busy_ms:.1f} ms per picture x {cfg.VISION_WORKERS} workers, "
+              f"{st['dropped']} pictures skipped, exposure {st['exposure_us']} us")
+        st.update(captured=0, dropped=0, analyse_s=0.0, analysed=0)
 
     def wait_new(self, last_id, timeout=None):
         with self.cond:
@@ -916,6 +995,7 @@ class VisionThread(threading.Thread):
 
     def stop(self):
         self.running = False
+        self._wake_workers()
         try:
             self.cap.stop()
         except Exception:

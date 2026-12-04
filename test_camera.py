@@ -18,6 +18,8 @@ from urllib.parse import urlparse, parse_qs
 import cv2
 import numpy as np
 import picamera2
+
+import robot_config
  
  
 CAPTURE_SIZE = (640, 480)
@@ -41,9 +43,9 @@ KERNEL = np.ones((3, 3), np.uint8)
 MAX_TOPDOWN_SIDE = 1600
 ALIGN_MAX_SIDE = 1000
  
-COLOURS = ["blue", "yellow", "white", "green", "orange"]
+COLOURS = ["blue", "yellow", "white", "green", "orange", "orange_far"]
 MASK_BGR = {"blue": (255, 90, 0), "yellow": (0, 255, 255), "white": (255, 255, 255),
-            "green": (0, 200, 0), "orange": (0, 140, 255)}
+            "green": (0, 200, 0), "orange": (0, 140, 255), "orange_far": (0, 90, 255)}
  
 # HSV in OpenCV units: H 0-179, S 0-255, V 0-255. Starting points - tune them with the sliders.
 DEFAULT_HSV = {
@@ -52,6 +54,8 @@ DEFAULT_HSV = {
     "white":  {"lo": [0, 0, 200],    "hi": [179, 50, 255]},
     "green":  {"lo": [40, 80, 50],   "hi": [85, 255, 255]},
     "orange": {"lo": [5, 150, 150],  "hi": [18, 255, 255]},
+    # the robot counts orange_far as orange only beyond vision.FAR_BALL_CM from its centre
+    "orange_far": {"lo": [3, 80, 90], "hi": [16, 255, 255]},
 }
 HSV_LIMITS = (179, 255, 255)
  
@@ -262,6 +266,14 @@ def camera_controls(c):
     return ctrl
  
  
+def frame_limits(c):
+    """The same frame time the robot uses (vision.py), so colours are tuned at the exposure the robot gets."""
+    frame_us = int(1e6 / robot_config.VISION_MAX_FPS)
+    if not c["ae"]:
+        frame_us = max(frame_us, int(c["exposure_us"]))
+    return {"FrameDurationLimits": (frame_us, frame_us)}
+ 
+ 
 def supported_controls(cam, ctrl):
     have = getattr(cam, "camera_controls", None)
     if not isinstance(have, dict) or not have:
@@ -385,7 +397,8 @@ def compute_masks(frame, hsv_cfg, seen):
         m = cv2.inRange(hsv, lo, hi)
         if seen is not None:
             m = cv2.bitwise_and(m, seen)
-        masks[name] = cv2.morphologyEx(m, cv2.MORPH_OPEN, KERNEL)
+        # far balls are only a few pixels, so orange_far is shown unopened like the robot keeps it
+        masks[name] = m if name == "orange_far" else cv2.morphologyEx(m, cv2.MORPH_OPEN, KERNEL)
     return masks
  
  
@@ -492,7 +505,14 @@ def build_montage(final, annotated, masks, show_bg, unseen):
         shade_unseen(tile, unseen)
         pct = 100.0 * cv2.countNonZero(m) / total
         tiles.append(border(tag(fit(tile, cv2.INTER_NEAREST), f"{name} {pct:.1f}%")))
-    return np.vstack([np.hstack(tiles[0:3]), np.hstack(tiles[3:6])])
+    clipped = final.max(axis=2) >= 250
+    tile = (final // 4).copy()
+    tile[clipped] = (255, 0, 255)
+    shade_unseen(tile, unseen)
+    tiles.append(border(tag(fit(tile, cv2.INTER_NEAREST), f"clipped {100.0 * np.count_nonzero(clipped) / total:.1f}%")))
+    half = (len(tiles) + 1) // 2
+    tiles += [np.zeros_like(tiles[0])] * (2 * half - len(tiles))
+    return np.vstack([np.hstack(tiles[:half]), np.hstack(tiles[half:])])
  
  
  
@@ -693,7 +713,7 @@ def make_camera():
     cam = picamera2.Picamera2()
     config = cam.create_preview_configuration(main={"size": CAPTURE_SIZE, "format": "RGB888"})
     cam.configure(config)
-    cam.set_controls(supported_controls(cam, camera_controls(CFG.camera)))
+    cam.set_controls(supported_controls(cam, {**camera_controls(CFG.camera), **frame_limits(CFG.camera)}))
     print("[camera] focus:", ("autofocus" if CFG.camera["af"] else f"manual {CFG.camera['lens_position']:.2f} dioptres")
           if has_focus(cam) else "this camera has no focus control (setting ignored)")
     cam.start()
@@ -917,6 +937,111 @@ def api_hsv_reset(body):
     entry = CFG.reset_hsv(name)
     CFG.save()
     return {"ok": True, "hsv": entry, "msg": f"{name} reset to defaults."}
+
+ 
+ 
+PICK_MARGIN = (3, 15, 15)   # H, S, V added round the sampled pixels when a range is made from them
+PICKS = []                  # one array of HSV pixels (N x 3) per click on the picture
+ 
+ 
+def pick_source(mode, x, y):
+    """Image behind the view `mode` and the pixel in it that the click at (x, y) lands on."""
+    with S.lock:
+        raw, und, td, final = S.raw, S.undist, S.topdown, S.final
+    if mode == "masks":
+        if final is None:
+            return None, x, y
+        # every montage tile is `final` scaled down the same way build_montage does it
+        h, w = final.shape[:2]
+        scale = min(1.0, 320.0 / max(w, h))
+        tw, th = max(1, int(w * scale)), max(1, int(h * scale))
+        return final, (x % tw) / scale, (y % th) / scale
+    flat = und if und is not None else raw
+    img = {"detect": final, "raw": raw, "calib": raw, "undistorted": flat,
+           "topdown": td if td is not None else flat}.get(mode)
+    return img, x, y
+ 
+ 
+def hsv_range(pixels, margin=PICK_MARGIN):
+    """lo/hi covering the 2nd-98th percentile of `pixels` (N x 3 HSV) plus `margin`.
+    Hue is measured round its circular mean, so reds either side of 0/179 stay together.
+    Returns (entry, note); note says when the hue range ran past 0 or 179 and was cut there."""
+    pixels = np.asarray(pixels, np.float64).reshape(-1, 3)
+    ang = np.radians(pixels[:, 0] * 2.0)
+    ref = (np.degrees(np.arctan2(np.sin(ang).mean(), np.cos(ang).mean())) / 2.0) % 180.0
+    rel = (pixels[:, 0] - ref + 90.0) % 180.0 - 90.0
+    h_lo = ref + np.percentile(rel, 2) - margin[0]
+    h_hi = ref + np.percentile(rel, 98) + margin[0]
+    note = ""
+    if h_hi - h_lo >= HSV_LIMITS[0] / 2:   # hue this spread out (white, grey, black) means any hue
+        h_lo, h_hi = 0, HSV_LIMITS[0]
+    elif h_lo < 0 or h_hi > HSV_LIMITS[0]:
+        note = "hue runs past 0/179, the range is cut there (the HSV sliders cannot wrap)"
+    lo, hi = [h_lo], [h_hi]
+    for c in (1, 2):
+        lo.append(np.percentile(pixels[:, c], 2) - margin[c])
+        hi.append(np.percentile(pixels[:, c], 98) + margin[c])
+    return clean_hsv({"lo": lo, "hi": hi}), note
+ 
+ 
+def api_pick(body):
+    try:
+        x, y = float(body["x"]), float(body["y"])
+        size = max(1, min(int(body.get("size", 5)), 41))
+    except (KeyError, ValueError, TypeError):
+        return {"ok": False, "msg": "Bad pick position."}
+    img, px, py = pick_source(body.get("mode"), x, y)
+    if img is None:
+        return {"ok": False, "msg": "No picture in this view yet."}
+    h, w = img.shape[:2]
+    cx, cy = int(min(max(px, 0), w - 1)), int(min(max(py, 0), h - 1))
+    r = size // 2
+    patch = cv2.cvtColor(img[max(cy - r, 0):cy + r + 1, max(cx - r, 0):cx + r + 1], cv2.COLOR_BGR2HSV)
+    hsv = cv2.cvtColor(img[cy:cy + 1, cx:cx + 1], cv2.COLOR_BGR2HSV)[0, 0]
+    PICKS.append(patch.reshape(-1, 3))
+    with CFG.lock:
+        arrays = dict(CFG.arrays)
+    share = {}
+    for name in COLOURS:
+        lo, hi = arrays[name]
+        n = cv2.countNonZero(cv2.inRange(patch, lo, hi))
+        if n:
+            share[name] = round(100.0 * n / (patch.shape[0] * patch.shape[1]))
+    pooled = np.concatenate(PICKS)
+    rng, note = hsv_range(pooled)
+    b, g, rr = (int(v) for v in img[cy, cx])
+    return {"ok": True, "rgb": [rr, g, b], "hsv": [int(v) for v in hsv],
+            "inside": [n for n in COLOURS if np.all(hsv >= arrays[n][0]) and np.all(hsv <= arrays[n][1])],
+            "patch": hsv_range(patch, (0, 0, 0))[0], "patch_px": [patch.shape[1], patch.shape[0]],
+            "share": share, "n": len(PICKS), "pixels": int(len(pooled)), "range": rng, "note": note}
+ 
+ 
+def api_pick_apply(body):
+    name, how = body.get("name"), body.get("how")
+    if name not in COLOURS or how not in ("set", "widen"):
+        return {"ok": False, "msg": "Unknown colour."}
+    if not PICKS:
+        return {"ok": False, "msg": "No samples yet - tick Colour picker and click the picture."}
+    rng, note = hsv_range(np.concatenate(PICKS))
+    if how == "widen":
+        with CFG.lock:
+            cur = CFG.hsv[name]
+        rng = {"lo": [min(a, b) for a, b in zip(cur["lo"], rng["lo"])],
+               "hi": [max(a, b) for a, b in zip(cur["hi"], rng["hi"])]}
+    entry = CFG.set_hsv(name, rng["lo"], rng["hi"])
+    CFG.save()
+    msg = f"{name} now H {entry['lo'][0]}-{entry['hi'][0]}  S {entry['lo'][1]}-{entry['hi'][1]}  V {entry['lo'][2]}-{entry['hi'][2]}."
+    if note:
+        msg += f" Note: {note}."
+    return {"ok": True, "hsv": entry, "msg": msg}
+ 
+ 
+def api_pick_clear(undo):
+    if undo and PICKS:
+        PICKS.pop()
+    elif not undo:
+        PICKS.clear()
+    return {"ok": True, "n": len(PICKS)}
  
  
 def api_camera(body):
@@ -943,7 +1068,7 @@ def api_camera(body):
     except (ValueError, TypeError):
         return {"ok": False, "msg": "Bad camera values."}
     try:
-        CAM.set_controls(supported_controls(CAM, camera_controls(new)))
+        CAM.set_controls(supported_controls(CAM, {**camera_controls(new), **frame_limits(new)}))
     except Exception as e:
         return {"ok": False, "msg": f"Camera rejected controls: {e!r}", "camera": new}
     if body.get("save"):
@@ -1282,6 +1407,16 @@ PAGE = r"""<!doctype html>
   <button class="a" onclick="resetColour()">Reset this colour</button>
   <button class="a" onclick="showSnippet()">Python snippet</button>
   <textarea id="snip" readonly onclick="this.select()"></textarea>
+  <div style="margin-top:8px"><label><input type="checkbox" id="cpick"> Colour picker</label>
+   patch <input type="number" id="cpick_n" value="5" min="1" max="41" step="2"> px</div>
+  <div class="dim">Tick it, then click the picture on any tab (on Masks, any tile). Shows the pixel's RGB / HSV and which colours
+   it already counts as. Each click is kept as a sample; the buttons below change the colour picked above to cover
+   all samples (plus H 3, S/V 15 either side).</div>
+  <div id="pickout" style="font:12px monospace;white-space:pre-wrap;margin:4px 0"></div>
+  <button class="a" onclick="pickApply('set')">Set colour to samples</button>
+  <button class="a" onclick="pickApply('widen')">Widen colour to samples</button><br>
+  <button class="a" onclick="pickClear(true)">Undo sample</button>
+  <button class="a" onclick="pickClear(false)">Clear samples</button>
  </details>
  <details open><summary>Camera: white balance, exposure &amp; focus</summary>
   <div class="dim">Tip: leave auto on until the image looks right, then untick - it freezes at the current values.
@@ -1379,20 +1514,20 @@ const HINTS={
  calib:'Live checkerboard detection. Coloured corners = detected; press Capture.',
  undistorted:'Fisheye-corrected frame (not rotated). Straight lines should look straight. Use the balance / zoom-out sliders to keep the edges.',
  topdown:'Bird\'s-eye view (before the camera turn), built directly from the raw fisheye image. Green cross = robot centre.'};
-const SWATCH={blue:'#38f',yellow:'#fd2',white:'#fff',green:'#3b3',orange:'#f80'};
+const SWATCH={blue:'#38f',yellow:'#fd2',white:'#fff',green:'#3b3',orange:'#f80',orange_far:'#f50'};
 const CH=[['H',0,179],['S',0,255],['V',0,255]];
 const CAMS=[['exposure_us','Exposure µs',100,33000,100,'ae'],['analogue_gain','Gain',1,16,0.1,'ae'],
             ['red_gain','Red gain',0.5,8,0.05,'awb'],['blue_gain','Blue gain',0.5,8,0.05,'awb'],
             ['lens_position','Focus dpt',0,15,0.1,'af']];
 const $=id=>document.getElementById(id);
 const JH={'Content-Type':'application/json'};
-let mode='masks',picking=false,robotPick=false,points=[],cfg=null,cur='blue';
+let mode='masks',picking=false,robotPick=false,points=[],cfg=null,cur='blue',colourPick=false,pickPts=[];
 const view=$('view'),ov=$('ov'),wrap=$('wrap');
  
 // ---------- tabs / stream ----------
 MODES.forEach(([m,t])=>{const b=document.createElement('button');b.textContent=t;b.id='tab_'+m;b.onclick=()=>setMode(m);$('tabs').appendChild(b)});
 function setMode(m){
-  mode=m;picking=false;robotPick=false;points=[];wrap.classList.remove('pick');
+  mode=m;picking=false;robotPick=false;points=[];wrap.classList.toggle('pick',colourPick);
   wrap.classList.toggle('paint',painting&&m==='raw');
   MODES.forEach(([k])=>$('tab_'+k).classList.toggle('on',k===m));
   $('hint').textContent=HINTS[m];
@@ -1449,6 +1584,31 @@ async function showSnippet(){
   const t=await (await fetch('/api/snippet')).text();
   const a=$('snip');a.value=t;a.style.display='block';a.select()}
  
+// ---------- colour picker ----------
+$('cpick').onchange=()=>{colourPick=$('cpick').checked;wrap.classList.toggle('pick',colourPick)};
+const rngTxt=r=>`H ${r.lo[0]}-${r.hi[0]}  S ${r.lo[1]}-${r.hi[1]}  V ${r.lo[2]}-${r.hi[2]}`;
+async function pickAt(x,y){
+  const j=await post('/api/pick',{mode,x,y,size:+$('cpick_n').value});
+  if(!j.ok)return;
+  pickPts.push([mode,x,y]);draw();
+  const out=$('pickout');out.textContent='';
+  const sw=document.createElement('span');
+  sw.style.cssText=`display:inline-block;width:14px;height:14px;vertical-align:middle;border:1px solid #888;margin-right:6px;background:rgb(${j.rgb.join(',')})`;
+  out.appendChild(sw);
+  const share=Object.entries(j.share).map(([k,v])=>k+' '+v+'%').join(', ')||'none';
+  out.appendChild(document.createTextNode(
+    `RGB ${j.rgb.join(', ')}   HSV ${j.hsv.join(', ')}\n`+
+    `counts as: ${j.inside.join(', ')||'nothing'}\n`+
+    `patch ${j.patch_px.join('x')}: ${rngTxt(j.patch)}\n  matched: ${share}\n`+
+    `${j.n} sample${j.n>1?'s':''} (${j.pixels} px) -> ${rngTxt(j.range)}`+(j.note?'\n'+j.note:'')))}
+async function pickApply(how){
+  const j=await post('/api/pick/apply',{name:cur,how});
+  if(j.hsv){cfg.hsv[cur]=j.hsv;refreshHsv()}}
+async function pickClear(undo){
+  const j=await post(undo?'/api/pick/undo':'/api/pick/clear');
+  if(undo)pickPts.pop();else pickPts=[];
+  $('pickout').textContent=j.n?j.n+' samples kept':'';draw()}
+
 // ---------- camera sliders ----------
 function buildCam(){
   const box=$('cambox');
@@ -1557,7 +1717,8 @@ wrap.addEventListener('click',e=>{
   if(paintOn())return;
   const r=view.getBoundingClientRect();
   const x=(e.clientX-r.left)/r.width*view.naturalWidth,y=(e.clientY-r.top)/r.height*view.naturalHeight;
-  if(robotPick){robotPick=false;wrap.classList.remove('pick');$('hint').textContent=HINTS[mode];post('/api/robot',{x,y});return}
+  if(robotPick){robotPick=false;wrap.classList.toggle('pick',colourPick);$('hint').textContent=HINTS[mode];post('/api/robot',{x,y});return}
+  if(colourPick&&!picking){pickAt(x,y);return}
   if(!picking||points.length>=4)return;
   points.push([x,y]);draw()});
 function draw(){
@@ -1574,6 +1735,8 @@ function draw(){
     if(paintOn()&&cursorPt){const b=+$('brush').value/2;
       c.strokeStyle=$('pm_erase').checked?'#0f0':'#fff';c.lineWidth=1;
       c.beginPath();c.ellipse(cursorPt[0]*sx,cursorPt[1]*sy,b*sx,b*sy,0,0,7);c.stroke()}}
+  if(!picking)pickPts.forEach(([m,x,y],i)=>{if(m!==mode)return;
+    c.strokeStyle=i===pickPts.length-1?'#fff':'#ff0';c.lineWidth=1.5;c.beginPath();c.arc(x*sx,y*sy,5,0,7);c.stroke()});
   if(!picking)return;
   c.strokeStyle='#f80';c.fillStyle='#f33';c.lineWidth=1.5;c.font='bold 14px sans-serif';
   c.beginPath();points.forEach(([x,y],i)=>i?c.lineTo(x*sx,y*sy):c.moveTo(x*sx,y*sy));
@@ -1795,6 +1958,14 @@ class Handler(BaseHTTPRequestHandler):
                 res = api_hsv(body)
             elif path == "/api/hsv/reset":
                 res = api_hsv_reset(body)
+            elif path == "/api/pick":
+                res = api_pick(body)
+            elif path == "/api/pick/apply":
+                res = api_pick_apply(body)
+            elif path == "/api/pick/undo":
+                res = api_pick_clear(True)
+            elif path == "/api/pick/clear":
+                res = api_pick_clear(False)
             elif path == "/api/camera":
                 res = api_camera(body)
             elif path == "/api/undistort":

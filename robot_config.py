@@ -14,8 +14,9 @@ GOAL_SWITCH_CLOSED = "yellow"   # swap to "blue" if the robots go for the wrong 
 GOAL_FROM_CAMERA = False
 
 VISION_CONFIG = "robot_vision_config.json"
-VISION_MAX_FPS = 100
-VISION_CV_THREADS = 2
+VISION_MAX_FPS = 120         # the HQ camera's 1332x990 mode tops out at 120 fps
+VISION_CV_THREADS = 1        # OpenCV threads per vision worker
+VISION_WORKERS = 2           # camera pictures analysed at the same time
 
 CONTROL_PERIOD = 0.01
 

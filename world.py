@@ -257,13 +257,13 @@ N_PARTICLES = 300
 PREDICT_NOISE = 1.5
 PREDICT_NOISE_SPEED = 90.0
 LINE_SIGMA = 4.0
-LINE_CLIP = 12.0
+LINE_CLIP = 6.0
 LINE_WEIGHT = 30.0
 LINE_MIN_POINTS = 8
 LINE_MAX_POINTS = 120
 GOAL_SIGMA = 6.0
 GOAL_SIGMA_PER_CM = 0.12
-GOAL_OUTLIER = 0.05
+GOAL_OUTLIER = 0.005
 GOAL_X_DEADBAND = 3.0
 WALL_SIGMA = 5.0
 WALL_OUTLIER = 0.2
@@ -285,6 +285,54 @@ HEADING_GAIN = 0.15
 HEADING_MAX = math.radians(25.0)
 HEADING_FIT = 1.5
 HEADING_SETTLE = 15
+COARSE_ANGLES = np.radians(np.arange(-45.0, 45.0, 2.0))
+COARSE_BIN = 3.0
+COARSE_MIN_POINTS = 40
+COARSE_CLEAR = 1.5        # best line-alignment score / median score needed to trust the line angle
+COARSE_MIN_ERR = math.radians(12.0)
+COARSE_AGREE = math.radians(6.0)
+COARSE_FRAMES = 10
+COARSE_GOAL_X = field.PLAY_W / 2 + 10.0 - field.GOAL_W / 2   # most a goal's nearest point can be off to the side
+COARSE_GOAL_MARGIN = math.radians(8.0)
+
+
+def line_angle(pts):
+    """Turn (rad, -45..45 deg) that lines the points up with the field's x/y axes, or None if unclear."""
+    if len(pts) < COARSE_MIN_POINTS:
+        return None
+    c, s = np.cos(COARSE_ANGLES)[:, None], np.sin(COARSE_ANGLES)[:, None]
+    k, nb = len(COARSE_ANGLES), int(2 * field.WALL_L / COARSE_BIN)
+    rows = np.arange(k)[:, None] * nb
+    score = np.zeros(k)
+    for v in (pts[:, 0] * c - pts[:, 1] * s, pts[:, 0] * s + pts[:, 1] * c):
+        bins = np.clip((v / COARSE_BIN + nb / 2).astype(np.int64), 0, nb - 1)
+        h = np.bincount((rows + bins).ravel(), minlength=k * nb).reshape(k, nb)
+        score += np.sum(h.astype(np.float64) ** 2, axis=1)
+    i = int(np.argmax(score))
+    if score[i] < COARSE_CLEAR * np.median(score):
+        return None
+    lo, hi = score[(i - 1) % k], score[(i + 1) % k]
+    bend = lo - 2 * score[i] + hi
+    shift = 0.5 * (lo - hi) / bend if bend < 0 else 0.0
+    step = COARSE_ANGLES[1] - COARSE_ANGLES[0]
+    return float(wrap_pi(4 * (COARSE_ANGLES[i] + shift * step)) / 4)
+
+
+def quarter_turns_from_goals(turn, attack_near, own_near):
+    """Quarter turns (-1, 0, 1, 2) the goals allow on top of turn; None if no goal or more than one fits."""
+    fits = None
+    for near, sgn in ((attack_near, 1.0), (own_near, -1.0)):
+        if near is None:
+            continue
+        d = math.hypot(*near)
+        widest = math.asin(min(1.0, COARSE_GOAL_X / max(d, 1e-6))) + COARSE_GOAL_MARGIN
+        ok = set()
+        for q in (-1, 0, 1, 2):
+            vx, vy = rotate(near, turn + q * math.pi / 2)
+            if abs(math.atan2(sgn * vx, sgn * vy)) <= widest:
+                ok.add(q)
+        fits = ok if fits is None else fits & ok
+    return next(iter(fits)) if fits is not None and len(fits) == 1 else None
 
 
 def position_from_goals(attack_near, own_near):
@@ -311,6 +359,8 @@ class Localiser:
         self.ymax = field.WALL_L / 2 - 5.0
         self.vel = np.zeros(2)
         self.dh = 0.0
+        self.dh_base = 0.0
+        self._coarse = []
         self._settled = 0
         self._kidnap = 0
         self._last_est = None
@@ -424,7 +474,37 @@ class Localiser:
             best = float(np.clip(-b / (2 * a), self._TURNS[0], self._TURNS[-1]))
         else:
             best = float(self._TURNS[int(np.argmin(costs))])
-        self.dh = float(np.clip(self.dh + HEADING_GAIN * best * HEADING_TRY, -HEADING_MAX, HEADING_MAX))
+        fine = float(np.clip(wrap_pi(self.dh + HEADING_GAIN * best * HEADING_TRY - self.dh_base), -HEADING_MAX, HEADING_MAX))
+        self.dh = wrap_pi(self.dh_base + fine)
+
+    def coarse_heading(self, pts, attack_near, own_near):
+        """Big heading fix: the lines give the error modulo 90 deg, the goals pick the quarter turn.
+        Returns the turn applied to dh (0.0 if none)."""
+        turn = line_angle(pts)
+        q = quarter_turns_from_goals(0.0 if turn is None else turn, attack_near, own_near)
+        if turn is None and not q:
+            self._coarse.clear()
+            return 0.0
+        total = wrap_pi((turn or 0.0) + (q or 0) * math.pi / 2)
+        if abs(total) < COARSE_MIN_ERR:
+            self._coarse.clear()
+            return 0.0
+        self._coarse.append(total)
+        if len(self._coarse) < COARSE_FRAMES:
+            return 0.0
+        mid = float(np.median(self._coarse))
+        spread = max(abs(wrap_pi(v - mid)) for v in self._coarse)
+        self._coarse.pop(0)
+        if spread > COARSE_AGREE:
+            return 0.0
+        self._coarse.clear()
+        self.dh = self.dh_base = wrap_pi(self.dh + mid)
+        self.reset_uniform()
+        return mid
+
+    def reset_heading(self):
+        self.dh = self.dh_base = 0.0
+        self._coarse.clear()
 
     def update(self, t, line_pts_rel, attack_near_rel=None, own_near_rel=None, walls=None):
         dt = 0.0 if self._last_t is None else t - self._last_t
@@ -436,6 +516,13 @@ class Localiser:
             own_near_rel = None if own_near_rel is None else rotate(own_near_rel, self.dh)
             if walls is not None:
                 walls = (walls[0], [a + self.dh for a in walls[1]])
+        turn = self.coarse_heading(line_pts_rel, attack_near_rel, own_near_rel) if HEADING_FIX else 0.0
+        if turn:
+            line_pts_rel = rotate_points(line_pts_rel, turn)
+            attack_near_rel = None if attack_near_rel is None else rotate(attack_near_rel, turn)
+            own_near_rel = None if own_near_rel is None else rotate(own_near_rel, turn)
+            if walls is not None:
+                walls = (walls[0], [a + turn for a in walls[1]])
 
         self.correct_lines(line_pts_rel)
         if attack_near_rel is not None:
@@ -522,7 +609,7 @@ class LocalisationThread(threading.Thread):
         if self._reset:
             self._reset = False
             self.loc.reset_uniform()
-            self.loc.dh = 0.0
+            self.loc.reset_heading()
         att = self.attack_colour()
         own = other_goal(att)
         c = det.compass

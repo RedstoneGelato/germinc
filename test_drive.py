@@ -163,6 +163,8 @@ class DriveBot(Robot):
     def step(self, guard):
         """One control loop: switch auto on if asked, then one Brain tick."""
         if self.turn_on:
+            self.imu.zero()        # the robot faces the attack goal when auto is switched on
+            self.loc.relocalise()
             guard.brain.strategy.reset()
             self.mover.reset()
             with self.lock:
