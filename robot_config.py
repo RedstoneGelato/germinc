@@ -63,7 +63,7 @@ class AttackRobot:               # the striker (main_attack.py)
     DRIVE_MOTORS = [             # order: front-left, back-left, back-right, front-right (pushes at 45/135/225/315 deg)
         Motor(25, 1352943616, 1239),
         Motor(26, 1562013184, 1257),
-        Motor(28, 1790344448, 1226),
+        Motor(32, 1790344448, 1226),
         Motor(27, 1764227840, 1247),
     ]
     DRIBBLER = None   # None = no dribbler
