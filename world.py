@@ -296,6 +296,8 @@ COARSE_CLEAR = 1.5        # best line-alignment score / median score needed to t
 COARSE_MIN_ERR = math.radians(12.0)
 COARSE_AGREE = math.radians(6.0)
 COARSE_FRAMES = 10
+COARSE_GOAL_FRAMES = 10   # goal frames that must all show the same quarter turn before it is applied
+COARSE_LINE_MAX = math.radians(40.0)   # most the lines alone may turn the heading away from the IMU's quarter
 COARSE_GOAL_X = field.PLAY_W / 2 + 10.0 - field.GOAL_W / 2   # most a goal's nearest point can be off to the side
 COARSE_GOAL_MARGIN = math.radians(8.0)
 
@@ -365,6 +367,8 @@ class Localiser:
         self.dh = 0.0
         self.dh_base = 0.0
         self._coarse = []
+        self._quarters = []
+        self.quarter = 0.0
         self._settled = 0
         self._kidnap = 0
         self._last_est = None
@@ -490,21 +494,29 @@ class Localiser:
         else:
             best = float(self._TURNS[int(np.argmin(costs))])
         fine = float(np.clip(wrap_pi(self.dh + HEADING_GAIN * best * HEADING_TRY - self.dh_base), -HEADING_MAX, HEADING_MAX))
-        self.dh = wrap_pi(self.dh_base + fine)
+        off = float(np.clip(wrap_pi(self.dh_base + fine - self.quarter), -COARSE_LINE_MAX, COARSE_LINE_MAX))
+        self.dh = wrap_pi(self.quarter + off)
 
     def coarse_heading(self, pts, attack_near, own_near):
-        """Big heading fix: the lines give the error modulo 90 deg, the goals pick the quarter turn.
+        """Big heading fix. The IMU keeps the quarter turn (0/90/180/-90) unless the goals show another one;
+        the lines alone only fix the error within COARSE_LINE_MAX of that quarter.
         Returns the turn applied to dh (0.0 if none)."""
         turn = line_angle(pts)
         q = quarter_turns_from_goals(0.0 if turn is None else turn, attack_near, own_near)
-        if turn is None and not q:
+        if q == 0:
+            self._quarters.clear()
+        elif q is not None:
+            self._quarters.append(q)
+            if len(self._quarters) >= COARSE_GOAL_FRAMES:
+                if len(set(self._quarters)) == 1:
+                    self.quarter = wrap_pi(self.quarter + q * math.pi / 2)
+                    return self._turn_heading(wrap_pi((turn or 0.0) + q * math.pi / 2))
+                self._quarters.pop(0)
+        if turn is None or abs(turn) < COARSE_MIN_ERR or \
+                abs(wrap_pi(self.dh_base + turn - self.quarter)) > COARSE_LINE_MAX:
             self._coarse.clear()
             return 0.0
-        total = wrap_pi((turn or 0.0) + (q or 0) * math.pi / 2)
-        if abs(total) < COARSE_MIN_ERR:
-            self._coarse.clear()
-            return 0.0
-        self._coarse.append(total)
+        self._coarse.append(turn)
         if len(self._coarse) < COARSE_FRAMES:
             return 0.0
         mid = float(np.median(self._coarse))
@@ -512,14 +524,19 @@ class Localiser:
         self._coarse.pop(0)
         if spread > COARSE_AGREE:
             return 0.0
+        return self._turn_heading(mid)
+
+    def _turn_heading(self, turn):
         self._coarse.clear()
-        self.dh = self.dh_base = wrap_pi(self.dh + mid)
+        self._quarters.clear()
+        self.dh = self.dh_base = wrap_pi(self.dh + turn)
         self.reset_uniform()
-        return mid
+        return turn
 
     def reset_heading(self):
-        self.dh = self.dh_base = 0.0
+        self.dh = self.dh_base = self.quarter = 0.0
         self._coarse.clear()
+        self._quarters.clear()
 
     def update(self, t, line_pts_rel, attack_near_rel=None, own_near_rel=None, walls=None,
                attack_edges=None, own_edges=None):
