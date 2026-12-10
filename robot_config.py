@@ -47,7 +47,7 @@ LINE_ESCAPE_SPEED = BASE_SPEED * 1.5
 MOTOR_MAX = BASE_SPEED * 1.5
 TURN_MAX = 0.6
 TURN_FULL_ERR = 1.0
-DRIVE_ANGLE_OFFSET = 0.0     # TUNE: degrees the strategy's drive direction is turned before the wheels: + = anticlockwise, -90 = 90 clockwise (test_drive.py can try it live)
+DRIVE_ANGLE_OFFSET = -90     # TUNE: degrees the strategy's drive direction is turned before the wheels
 DRIBBLE_TURN_MAX = 0.4
 DRIBBLE_SPEED_MIN = 0.38
 DRIBBLE_MAX_ACCEL = 10.0
