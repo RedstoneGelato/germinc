@@ -5,12 +5,14 @@ goals, other robots, line / edge state and where each came from.
 
 Sections:
   1. Line sensors: is the robot on a white line, and which way is back in (LineFusion, limit_outward)
-  2. Localisation: where the robot is on the field from the lines and goals the camera sees (Localiser, Pose)
+  2. Localisation: where the robot is on the field from the lines and goals the camera sees and the wheel
+     encoders (Odometry, Localiser, Pose)
   3. Goals seen by the camera: which way we face, own goal in front of the kicker
   4. World: ball, goals, other robots and the line state put together each loop (World.update)"""
 import math
 import threading
 import time
+from collections import deque
 
 import numpy as np
 
@@ -300,6 +302,16 @@ COARSE_GOAL_FRAMES = 10   # goal frames that must all show the same quarter turn
 COARSE_LINE_MAX = math.radians(40.0)   # most the lines alone may turn the heading away from the IMU's quarter
 COARSE_GOAL_X = field.PLAY_W / 2 + 10.0 - field.GOAL_W / 2   # most a goal's nearest point can be off to the side
 COARSE_GOAL_MARGIN = math.radians(8.0)
+ODOM_NOISE = 0.5          # cm of spread added per camera frame when moving by wheel odometry
+ODOM_NOISE_FRAC = 0.1     # extra spread per cm the wheels say the robot moved (wheel slip, scale error)
+ODOM_LOOSE = 0.2          # fraction of particles moved by a random part of the wheel distance with camera-guess
+                          # spread, so the filter still follows when the wheels spin on the spot or the robot is pushed
+ODOM_STILL = 0.02         # fastest wheel below this many BASE_SPEEDs = wheels not turning
+ODOM_STALL_CMD = 0.2      # wheels driven at more than this many BASE_SPEEDs ...
+ODOM_STALL_TIME = 0.2     # ... for this many seconds without turning = stalled
+ODOM_STALE = 0.1          # s without an encoder reading after which odometry is not used
+ODOM_MAX_DT = 0.05        # longest s one encoder reading is integrated over
+ODOM_HISTORY = 300        # encoder readings kept (pose at an older camera picture's time)
 
 
 def line_angle(pts):
@@ -339,6 +351,79 @@ def quarter_turns_from_goals(turn, attack_near, own_near):
                 ok.add(q)
         fits = ok if fits is None else fits & ok
     return next(iter(fits)) if fits is not None and len(fits) == 1 else None
+
+
+def wheels_to_velocity(wheels, compass):
+    """Field velocity in cm/s (IMU heading frame) from the four measured wheel speeds (motor speed units)."""
+    mx = sum(w * math.cos(a) for w, a in zip(wheels, WHEEL_ANGLES)) / 2
+    my = sum(w * math.sin(a) for w, a in zip(wheels, WHEEL_ANGLES)) / 2
+    mx, my = rotate((mx, my), -math.radians(cfg.DRIVE_ANGLE_OFFSET))
+    return rotate((my * cfg.ODOM_CM_PER_UNIT, -mx * cfg.ODOM_CM_PER_UNIT), compass)
+
+
+WHEEL_ANGLES = tuple(k * math.pi / 4 for k in (1, 3, 5, 7))
+
+
+class Odometry:
+    """Distance driven from the motor drivers' measured wheel speeds, added up in the field frame of the IMU
+    heading (without the localiser's dh). Also says whether the wheels turn (moving) and whether they are
+    driven but not turning (stalled). add() is called from the motor thread, the rest from other threads."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        with self.lock:
+            self.hist = deque(maxlen=ODOM_HISTORY)
+            self.x = self.y = 0.0
+            self.vel = (0.0, 0.0)
+            self.moving = False
+            self.stalled = False
+            self._t = None
+            self._stall_since = None
+
+    def add(self, t, wheels, commanded, compass):
+        vel = wheels_to_velocity(wheels, compass)
+        moving = max(abs(w) for w in wheels) > ODOM_STILL * cfg.BASE_SPEED
+        driven = max(abs(c) for c in commanded) > ODOM_STALL_CMD * cfg.BASE_SPEED
+        with self.lock:
+            if self._t is not None:
+                dt = min(max(t - self._t, 0.0), ODOM_MAX_DT)
+                self.x += vel[0] * dt
+                self.y += vel[1] * dt
+            self._t = t
+            self.vel = tuple(vel)
+            self.moving = moving
+            if driven and not moving:
+                self._stall_since = t if self._stall_since is None else self._stall_since
+                self.stalled = t - self._stall_since > ODOM_STALL_TIME
+            else:
+                self._stall_since = None
+                self.stalled = False
+            self.hist.append((t, self.x, self.y))
+
+    def at(self, t):
+        """(x, y) driven at time t, or None when there are no readings around t."""
+        with self.lock:
+            if not self.hist or t < self.hist[0][0] or t > self.hist[-1][0] + ODOM_STALE:
+                return None
+            for i in range(len(self.hist) - 1, -1, -1):
+                t0, x0, y0 = self.hist[i]
+                if t0 <= t:
+                    if i == len(self.hist) - 1:
+                        return x0 + self.vel[0] * (t - t0), y0 + self.vel[1] * (t - t0)
+                    t1, x1, y1 = self.hist[i + 1]
+                    f = (t - t0) / (t1 - t0) if t1 > t0 else 0.0
+                    return x0 + (x1 - x0) * f, y0 + (y1 - y0) * f
+        return None
+
+    def delta(self, t0, t1):
+        """(dx, dy) driven between times t0 and t1, or None when either is not covered by readings."""
+        a, b = self.at(t0), self.at(t1)
+        if a is None or b is None:
+            return None
+        return b[0] - a[0], b[1] - a[1]
 
 
 def position_from_goals(attack_near, own_near):
@@ -394,10 +479,24 @@ class Localiser:
         np.clip(self.p[:, 0], -self.xmax, self.xmax, out=self.p[:, 0])
         np.clip(self.p[:, 1], -self.ymax, self.ymax, out=self.p[:, 1])
 
-    def predict(self, dt):
-        dt = min(max(dt, 0.0), 0.2)
-        sigma = PREDICT_NOISE + PREDICT_NOISE_SPEED * dt
-        self.p += self.vel * dt + self.rng.normal(0.0, sigma, self.p.shape)
+    def predict(self, dt, odom=None):
+        """odom = (dx, dy) cm the wheels drove since the last frame (IMU heading frame), None = use self.vel."""
+        if odom is not None:
+            d = np.array(rotate(odom, self.dh))
+            sigma = ODOM_NOISE + ODOM_NOISE_FRAC * math.hypot(*d)
+            self.p += d + self.rng.normal(0.0, sigma, self.p.shape)
+            k = int(self.n * ODOM_LOOSE)
+            if k:
+                loose = self.rng.choice(self.n, k, replace=False)
+                wide = PREDICT_NOISE + PREDICT_NOISE_SPEED * min(max(dt, 0.0), 0.2)
+                self.p[loose] -= d * self.rng.random((k, 1))
+                self.p[loose] += self.rng.normal(0.0, wide, (k, 2))
+            if dt > 0:
+                self.vel = d / dt
+        else:
+            dt = min(max(dt, 0.0), 0.2)
+            sigma = PREDICT_NOISE + PREDICT_NOISE_SPEED * dt
+            self.p += self.vel * dt + self.rng.normal(0.0, sigma, self.p.shape)
         self._clamp()
 
     def correct_lines(self, pts_rel):
@@ -539,10 +638,10 @@ class Localiser:
         self._quarters.clear()
 
     def update(self, t, line_pts_rel, attack_near_rel=None, own_near_rel=None, walls=None,
-               attack_edges=None, own_edges=None):
+               attack_edges=None, own_edges=None, odom=None):
         dt = 0.0 if self._last_t is None else t - self._last_t
         self._last_t = t
-        self.predict(dt)
+        self.predict(dt, odom)
         if self.dh:
             line_pts_rel = rotate_points(line_pts_rel, self.dh)
             attack_near_rel = None if attack_near_rel is None else rotate(attack_near_rel, self.dh)
@@ -591,13 +690,13 @@ class Localiser:
         if HEADING_FIX and self._settled > HEADING_SETTLE:
             self.refine_heading(line_pts_rel, x, y)
 
-        if std < CONFIDENT_STD and self._last_est is not None and dt > 0:
+        if odom is None and std < CONFIDENT_STD and self._last_est is not None and dt > 0:
             v = (np.array([x, y]) - self._last_est) / dt
             self.vel = (1 - VEL_SMOOTH) * self.vel + VEL_SMOOTH * v
             speed = float(np.hypot(*self.vel))
             if speed > VEL_MAX:
                 self.vel *= VEL_MAX / speed
-        elif std >= CONFIDENT_STD:
+        elif odom is None and std >= CONFIDENT_STD:
             self.vel *= 0.5
         self._last_est = np.array([x, y])
         return x, y, std
@@ -626,7 +725,9 @@ class LocalisationThread(threading.Thread):
         self.lock = threading.Lock()
         self.pose = Pose()
         self.walls = None
+        self.odometry = None      # Odometry of the wheel encoders, None = motion guessed from the camera
         self._reset = False
+        self._last_t = None
 
     def relocalise(self):
         self._reset = True
@@ -654,6 +755,10 @@ class LocalisationThread(threading.Thread):
         att = self.attack_colour()
         own = other_goal(att)
         c = det.compass
+        odom = None
+        if self.odometry is not None and self._last_t is not None:
+            odom = self.odometry.delta(self._last_t, det.t)
+        self._last_t = det.t
         g_att, g_own = det.goals[att], det.goals[own]
         x, y, std = self.loc.update(
             det.t, rotate_points(det.line_pts, c),
@@ -661,7 +766,8 @@ class LocalisationThread(threading.Thread):
             None if g_own is None else rotate(g_own.near, c),
             self.walls,
             None if g_att is None or g_att.edges is None else (g_att.edges[0] + c, g_att.edges[1] + c),
-            None if g_own is None or g_own.edges is None else (g_own.edges[0] + c, g_own.edges[1] + c))
+            None if g_own is None or g_own.edges is None else (g_own.edges[0] + c, g_own.edges[1] + c),
+            odom)
         with self.lock:
             self.pose = Pose(x, y, std, det.t, self.loc.dh)
 

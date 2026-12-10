@@ -13,6 +13,7 @@ from steelbar_powerful_bldc_driver import PowerfulBLDCDriver
 
 import robot_config as cfg
 from utils import HeadingFilter, wrap_pi
+from world import Odometry
 
 
 class IMUThread(threading.Thread):
@@ -244,6 +245,10 @@ class MotorThread(threading.Thread):
         if dribbler is not None:
             self.dribbler = self._make_driver(*dribbler)
             self.drivers.append(self.dribbler)
+        self.odometry = Odometry()
+        self.compass = None       # IMU heading function; set = the encoders are read into self.odometry
+        self.measured = (0, 0, 0, 0)
+        self._odom_errors = 0
 
     def _make_driver(self, addr, elec_offset, sincos_centre):
         m = PowerfulBLDCDriver(self.i2c, addr)
@@ -261,6 +266,7 @@ class MotorThread(threading.Thread):
 
     def run(self):
         errors = 0
+        loops = 0
         while self.running:
             try:
                 for wheel, speed in zip(self.wheels, self.speeds):
@@ -272,7 +278,27 @@ class MotorThread(threading.Thread):
                 errors += 1
                 if errors == 1 or errors % 1000 == 0:
                     print(f"Motor I2C error ({errors} in a row): {e!r}")
+            loops += 1
+            if self.compass is not None and cfg.WHEEL_ODOMETRY and loops % cfg.ODOM_READ_EVERY == 0:
+                self._read_encoders()
             time.sleep(0.005)
+
+    def _read_encoders(self):
+        try:
+            measured = []
+            for wheel in self.wheels:
+                wheel.update_quick_data_readout()
+                speed = wheel.get_speed_QDR()
+                if speed >= 1 << 31:        # the library reads the speed as unsigned
+                    speed -= 1 << 32
+                measured.append(-cfg.ENCODER_SIGN * speed)     # set_speed() is sent -speed
+            self.measured = tuple(measured)
+            self.odometry.add(time.monotonic(), self.measured, self.speeds, self.compass())
+            self._odom_errors = 0
+        except Exception as e:
+            self._odom_errors += 1
+            if self._odom_errors == 1 or self._odom_errors % 1000 == 0:
+                print(f"Encoder read error ({self._odom_errors} in a row): {e!r}")
 
     def set(self, speeds):
         self.speeds = tuple(speeds)

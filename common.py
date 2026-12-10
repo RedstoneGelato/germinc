@@ -11,7 +11,7 @@ import traceback
 import robot_config as cfg
 from motion import Mover
 from world import Pose, World, goal_colour_from_view, heading_from_goals, own_goal_ahead
-from utils import other_goal, wrap_pi
+from utils import other_goal, rotate, wrap_pi
 
 # TUNE
 CAMERA_BLIND = 0.3
@@ -60,6 +60,9 @@ class Robot:
 
         self.attack = "yellow"
         self.loc = LocalisationThread(self.vision, lambda: self.attack)
+        if cfg.WHEEL_ODOMETRY:
+            self.motors.compass = self.imu.compass
+            self.loc.odometry = self.motors.odometry
         self.loc.start()
 
         self.world = World()
@@ -261,11 +264,20 @@ class CameraWatch:
         return now - self.t > CAMERA_BLIND
 
 
-def pose_now(pose, vel):
-    """The pose moved on by the robot's velocity (cm/s) over the time since its camera picture was taken."""
-    if vel is None or not pose.confident:
+def pose_now(pose, vel, odometry=None):
+    """The pose moved on over the time since its camera picture was taken: by the distance the wheel encoders
+    measured (odometry), or else by the robot's velocity (vel, cm/s)."""
+    if not pose.confident:
         return pose
-    dt = min(max(time.monotonic() - pose.t, 0.0), POSE_AHEAD_MAX)
+    now = time.monotonic()
+    if now - pose.t <= POSE_AHEAD_MAX and odometry is not None:
+        d = odometry.delta(pose.t, now)
+        if d is not None:
+            dx, dy = rotate(d, pose.dh)
+            return Pose(pose.x + dx, pose.y + dy, pose.std, pose.t, pose.dh)
+    if vel is None:
+        return pose
+    dt = min(max(now - pose.t, 0.0), POSE_AHEAD_MAX)
     dx, dy = vel[0] * dt, vel[1] * dt
     shift = math.hypot(dx, dy)
     if shift > POSE_AHEAD_CM:
@@ -319,7 +331,8 @@ class Brain:
         ir = bot.pcb.ir_snapshot() if hasattr(bot.pcb, "ir_snapshot") else None
         world.update(frame_id, det, pose, bot.attack, mate, ir, colours, compass, bot.mover.vel)
         # ball and obstacles above are placed with the pose of their picture; where to drive from uses the pose now
-        pose = world.pose = pose_now(pose, getattr(getattr(bot.loc, "loc", None), "vel", None))
+        pose = world.pose = pose_now(pose, getattr(getattr(bot.loc, "loc", None), "vel", None),
+                                     getattr(bot.loc, "odometry", None))
         line = world.line
 
         desired_pos, desired_heading, dribbler_on = strategy.update(world, compass, mate, line.touches)
@@ -344,10 +357,17 @@ class Brain:
         line_text = "ON " + line.source if line.on_line else "off"
         self.status = (f"botstate={strategy.botstate} {strategy.phase} ball:{strategy.possession or '-'} line={line_text} "
                        f"pos=({pose.x:.0f},{pose.y:.0f})+-{pose.std:.0f} ball={world.ball}({world.ball_source}) "
-                       f"goals={world.goal_source} cam delay={1000 * (time.monotonic() - pose.t):.0f}ms")
+                       f"goals={world.goal_source} cam delay={1000 * (time.monotonic() - pose.t):.0f}ms"
+                       f"{odometry_text(getattr(bot.loc, 'odometry', None))}")
 
     def extra_state(self):
         return {}
+
+
+def odometry_text(odometry):
+    if odometry is None:
+        return ""
+    return " wheels=" + ("STALLED" if odometry.stalled else "moving" if odometry.moving else "still")
 
 
 class TickGuard:

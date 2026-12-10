@@ -52,6 +52,11 @@ DRIBBLE_TURN_MAX = 0.4
 DRIBBLE_SPEED_MIN = 0.38
 DRIBBLE_MAX_ACCEL = 10.0
 
+WHEEL_ODOMETRY = True        # True = the localisation moves the robot by the wheel encoders' measured speeds
+ODOM_CM_PER_UNIT = 200.0 / (math.sqrt(2) * BASE_SPEED)   # TUNE (python3 test_parts.py odometry): cm/s per motor speed unit
+ENCODER_SIGN = 1             # TUNE: -1 if test_parts.py odometry shows the wheels turning the wrong way
+ODOM_READ_EVERY = 2          # motor loops (5 ms each) per encoder read
+
 
 # ==================================== the two robots ====================================
 # What differs between the striker and the goalie. The classes are only used as named boxes of settings:

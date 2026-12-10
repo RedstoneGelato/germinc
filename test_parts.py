@@ -4,6 +4,8 @@
     python3 test_parts.py pcb         print the 32 line sensor readings; type a number + Enter to set the LED brightness
     python3 test_parts.py solenoid    fire the kicker each time you press Enter
     python3 test_parts.py motor       calibrate motor drivers and spin them by typed commands
+    python3 test_parts.py odometry    drive forward for a set time and print how far the wheel encoders say it went
+                                      (add "goalie" for the DefenseRobot's motors)
 
 Stop the normal robot program first (sudo systemctl stop germinc). Ctrl+C quits every test.
 To drive the whole robot by hand use test_drive.py; for the camera use test_camera.py and test_localisation.py.
@@ -239,10 +241,59 @@ def motor():
             driver.update_quick_data_readout()
 
 
-TESTS = {"imu": imu, "pcb": pcb, "solenoid": solenoid, "motor": motor}
+# ==================================== odometry ====================================
+ODOM_DRIVE_SPEED = 0.5       # BASE_SPEEDs
+ODOM_DRIVE_TIME = 1.0        # seconds
+
+
+def odometry():
+    """Each Enter drives the robot forward, stops, and prints the distance the encoders measured.
+    Measure the real distance with a tape: ODOM_CM_PER_UNIT (robot_config) * real / measured is the right value.
+    A negative forward distance means ENCODER_SIGN must be -1."""
+    import math
+    import robot_config as cfg
+    from hardware import IMUThread, MotorThread
+    from motion import field_to_robot, wheel_speeds
+    from utils import rotate
+
+    hw = cfg.DefenseRobot if "goalie" in sys.argv[2:] else cfg.AttackRobot
+    imu = IMUThread()
+    imu.start()
+    motors = MotorThread(hw.DRIVE_MOTORS)
+    motors.compass = imu.compass
+    motors.start()
+    while not imu.ready:
+        time.sleep(0.05)
+    speed = ODOM_DRIVE_SPEED * cfg.BASE_SPEED
+    x_robot, y_robot = rotate(field_to_robot((0.0, speed), 0.0), math.radians(cfg.DRIVE_ANGLE_OFFSET))
+    forward = wheel_speeds(x_robot, y_robot, speed)
+    print(f"Press ENTER to drive forward for {ODOM_DRIVE_TIME} s (ODOM_CM_PER_UNIT = {cfg.ODOM_CM_PER_UNIT:.4g}).")
+    try:
+        while True:
+            input()
+            imu.zero()
+            time.sleep(0.05)
+            start = (motors.odometry.x, motors.odometry.y)
+            motors.set(forward)
+            end_at = time.monotonic() + ODOM_DRIVE_TIME
+            while time.monotonic() < end_at:
+                print(f"commanded {motors.speeds}  measured {motors.measured}  "
+                      f"{'moving' if motors.odometry.moving else 'still'}{' STALLED' if motors.odometry.stalled else ''}")
+                time.sleep(0.1)
+            motors.stop()
+            time.sleep(0.5)
+            dx, dy = motors.odometry.x - start[0], motors.odometry.y - start[1]
+            print(f"encoders: {dy:.1f} cm forward, {dx:.1f} cm to the side ({math.hypot(dx, dy):.1f} cm)")
+    finally:
+        motors.stop()
+        time.sleep(0.05)
+        motors.running = False
+
+
+TESTS = {"imu": imu, "pcb": pcb, "solenoid": solenoid, "motor": motor, "odometry": odometry}
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2 or sys.argv[1] not in TESTS:
+    if len(sys.argv) not in (2, 3) or sys.argv[1] not in TESTS:
         sys.exit(__doc__)
     try:
         TESTS[sys.argv[1]]()

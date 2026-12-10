@@ -103,6 +103,9 @@ TOPDOWN_RADIUS = 150.0
 TOP_SPEED = 200.0
 TOP_SPIN = 6.0
 MOTOR_TAU = 0.08
+ENC_SCALE_SD = 0.03      # each wheel's encoder distance is off by this fraction (wheel size, carpet), fixed per robot
+ENC_NOISE = 0.01         # BASE_SPEEDs of random noise on each encoder reading
+ENC_SLIP = 0.3           # fraction of the change of speed the wheels make ahead of the robot (spin when speeding up / braking)
 
 BALL_RADIUS = cfg.BALL_RADIUS
 BALL_FRICTION = 0.8
@@ -507,6 +510,20 @@ class SimMotors:
         self.speeds = (0, 0, 0, 0)
         self.has_dribbler = has_dribbler
         self.dribbler = False
+        self.odometry = _world.Odometry()
+        self.rng = np.random.default_rng(0)
+        self.enc_scale = np.ones(4)
+
+    def read_encoders(self, vx, vy, w, target, h, compass):
+        """Wheel encoders: the wheels turn with the robot's motor-driven velocity (pushes from other robots and
+        walls are not seen), run ahead of it by ENC_SLIP of the change of speed, plus scale error and noise."""
+        vx, vy = vx + ENC_SLIP * (target[0] - vx), vy + ENC_SLIP * (target[1] - vy)
+        rx, ry = rotate([vx, vy], -h)
+        k = TOP_SPEED / (SQ2 * cfg.BASE_SPEED)
+        mx, my, rot = -ry / k, rx / k, w * cfg.BASE_SPEED / TOP_SPIN
+        wheels = [(mx * math.cos(a) + my * math.sin(a) - rot) * s + self.rng.normal(0, ENC_NOISE * cfg.BASE_SPEED)
+                  for a, s in zip(MOTOR_ANGLES, self.enc_scale)]
+        self.odometry.add(time.monotonic() + DT, wheels, self.speeds, compass)   # where the robot is after this tick
 
     def set(self, speeds):
         self.speeds = tuple(speeds)
@@ -604,6 +621,8 @@ class SimBot(Robot):
         self.vision = SimVision(rv)
         self.attack = "yellow"
         self.loc = code.LocalisationThread(self.vision, lambda: self.attack)
+        if code is CURRENT_CODE and cfg.WHEEL_ODOMETRY:
+            self.loc.odometry = self.motors.odometry
         self.world = code.World()
         if code.LineFusion is not None:
             self.lines = code.LineFusion()
@@ -660,6 +679,8 @@ class SimRobot(Body):
         self.vx += (tvx - self.vx) * a
         self.vy += (tvy - self.vy) * a
         self.w += (spin - self.w) * a
+        if getattr(self.bot.loc, "odometry", None) is not None:
+            self.bot.motors.read_encoders(self.vx, self.vy, self.w, (tvx, tvy), self.h, self.bot.imu.compass())
 
 
 class Sim:
@@ -700,6 +721,8 @@ class Sim:
             o_s.bot.comms.partner, o_g.bot.comms.partner = o_g.bot.comms, o_s.bot.comms
         for i, r in enumerate(self.players):
             r.bot.loc.loc.rng = np.random.default_rng(100 + i + 10 * seed)
+            r.bot.motors.rng = np.random.default_rng(400 + i + 10 * seed)
+            r.bot.motors.enc_scale = 1 + r.bot.motors.rng.normal(0, ENC_SCALE_SD, 4)
             if fast:
                 r.bot.loc = TruthLoc(r, np.random.default_rng(200 + i + 10 * seed))
         self.fast_ignore = self.rv.config["detection"]["ignore_cm"]
