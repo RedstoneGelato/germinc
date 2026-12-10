@@ -3,7 +3,7 @@ import math
 
 import robot_config as cfg
 from world import limit_outward
-from utils import wrap_pi
+from utils import rotate, wrap_pi
 
 BRAKE_SMOOTH = 0.5
 TURN_DEADBAND = 0.03
@@ -70,7 +70,7 @@ class Mover:
         else:
             self._smooth_towards(want, smooth)
 
-        x_robot, y_robot = field_to_robot(self.vel, compass)
+        x_robot, y_robot = rotate(field_to_robot(self.vel, compass), math.radians(cfg.DRIVE_ANGLE_OFFSET))
         speeds = [m - rot for m in wheel_speeds(x_robot, y_robot, math.hypot(x_robot, y_robot))]
         biggest = max(abs(m) for m in speeds)
         if biggest > cfg.MOTOR_MAX:

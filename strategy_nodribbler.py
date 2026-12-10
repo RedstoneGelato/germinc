@@ -18,7 +18,7 @@ LINE_UP_SLOW = 40.0         # cm from the spot behind the ball where lining up s
 LINE_UP_SPD_MIN = 0.4       # slowest lining-up speed, right at the spot
 FUNNEL = 1.0                # the spot behind the ball moves this many cm further back per cm the robot is off the line
 FUNNEL_MAX = 30.0
-MAX_ACCEL = 3.0             # biggest wheel speed change per second (x BASE_SPEED): lower = smoother, slower to react
+MAX_ACCEL = 6.0             # biggest wheel speed change per second (x BASE_SPEED): lower = smoother, slower to react
 
 
 def get_behind(me, ball, aim, pushing=False):

@@ -341,6 +341,9 @@ def field_jpeg():
     return data.tobytes() if ok else None
 
 
+DRIVE_OFFSETS = (0, -90, 90, 180)     # degrees the autonomous drive direction can be turned from the page
+
+
 def number(data, key, low, high):
     """The number data[key], limited to low..high. The page is not trusted to send sensible values."""
     value = float(data.get(key, 0))
@@ -375,6 +378,8 @@ def apply_command(cmd):
             drive.attack = cmd["attack"]
             drive.loc.relocalise()
         drive.speed_limit = number(cmd, "auto_limit", 0.05, 1.0)
+        if cmd.get("drive_offset") in DRIVE_OFFSETS:
+            cfg.DRIVE_ANGLE_OFFSET = float(cmd["drive_offset"])
         drive.set_auto(bool(cmd.get("auto")))
         if drive.auto or drive.turn_on:
             last_command = time.monotonic()
@@ -589,6 +594,7 @@ def main():
         defaults["turn_max"] = cfg.TURN_MAX
         defaults["max_speed"] = MAX_SPEED
         defaults["max_kick_pulse"] = MAX_KICK_PULSE
+        defaults["drive_offset"] = cfg.DRIVE_ANGLE_OFFSET
         PAGE = PAGE.replace("__DEFAULTS__", json.dumps(defaults))
         print("Hardware started" + (f", {len(problems)} part(s) missing (listed above)" if problems else ""))
         next_loop = time.monotonic()
@@ -656,6 +662,9 @@ PAGE = """<!doctype html>
   <legend>Autonomous (the robot's own strategy drives)</legend>
   <button id="auto">Autonomous is OFF (T)</button>
   <label>Attack goal <select id="attack"><option>yellow</option><option>blue</option></select></label>
+  <label>Drive direction turn <select id="driveOffset"><option value="0">0 (none)</option>
+    <option value="-90">90 clockwise</option><option value="90">90 anticlockwise</option>
+    <option value="180">180</option></select></label>
   <label>Autonomous speed limit: <b id="limitText"></b>
     <input id="limit" type="range" min="5" max="100" step="5" value="50"></label>
   <div id="pad2" style="display:flex; gap:8px">
@@ -664,7 +673,9 @@ PAGE = """<!doctype html>
   </div>
   <p class="hint">The camera view always shows what the strategy wants. Thick = seen now; thin = remembered or worked
   out from the position; "&gt;" = further than the camera sees. Cyan arrow = where it wants to go, light green arrow =
-  which way it wants to face, pink arrow = escaping a line. STOP, Space or closing the page switches it off.</p>
+  which way it wants to face, pink arrow = escaping a line. STOP, Space or closing the page switches it off.
+  Drive direction turn: turns where the strategy drives (not the manual buttons below); put the one that works into
+  robot_config.py DRIVE_ANGLE_OFFSET.</p>
   <div id="brain" style="font-family: monospace; white-space: pre-wrap"></div>
 </fieldset>
 
@@ -796,6 +807,7 @@ async function send() {
       wheel: wheel < 0 ? null : wheel,
       dribbler: dribblerOn, dribbler_speed: Number($("dribblerSpeed").value) || 0,
       auto: autoOn, attack: $("attack").value, auto_limit: $("limit").value / 100,
+      drive_offset: Number($("driveOffset").value),
     });
     if (autoOn && !s.auto) { autoOn = false; showHeld(); }
     if ((s.brain !== null) !== D.auto) location.reload();   // this page is from another run of test_drive
@@ -843,6 +855,7 @@ if (D.problems.length) {
   $("problems").innerText = "Not connected (the rest still works):\\n- " + D.problems.join("\\n- ");
 }
 if (!D.dribbler) { $("dribbler").disabled = true; $("dribbler").textContent = "No dribbler on this robot"; }
+$("driveOffset").value = String(D.drive_offset);
 if (D.camera) keepLoading($("camera"), "/camera.jpg"); else $("cameraBox").hidden = true;
 if (D.auto) keepLoading($("field"), "/field.jpg");
 else {

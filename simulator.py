@@ -18,6 +18,7 @@ time.monotonic = lambda: _SIM_T[0]
 
 import field  # noqa: E402  (imports after the clock patch on purpose)
 import robot_config as cfg  # noqa: E402
+cfg.DRIVE_ANGLE_OFFSET = 0.0      # the simulated wheels move the way motion.py expects
 from common import LedCalibrator, Robot  # noqa: E402
 from main_defence import GoalieBrain  # noqa: E402
 from main_attack import StrikerBrain  # noqa: E402
