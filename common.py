@@ -23,7 +23,8 @@ STATUS_PERIOD = 1.0
 STATE_FILE = "/dev/shm/germinc_state.json"   # RAM disk: survives a program restart, cleared on reboot
 STATE_MAX_AGE = 30.0
 CAM_HEADING_WRONG = math.radians(100)
-POSE_AHEAD_MAX = 0.3     # TUNE: s, longest camera delay the pose is moved forward over
+POSE_AHEAD_MAX = 0.3     # TUNE: s, longest camera delay the pose is moved forward over; 0 = off
+POSE_AHEAD_CM = 10.0     # TUNE: most cm the pose is moved forward
 CAM_VOTES_PAUSED = 20
 CAM_VOTES_RUNNING = 50
 LED_STEP = 50
@@ -265,7 +266,11 @@ def pose_now(pose, vel):
     if vel is None or not pose.confident:
         return pose
     dt = min(max(time.monotonic() - pose.t, 0.0), POSE_AHEAD_MAX)
-    return Pose(pose.x + vel[0] * dt, pose.y + vel[1] * dt, pose.std, pose.t, pose.dh)
+    dx, dy = vel[0] * dt, vel[1] * dt
+    shift = math.hypot(dx, dy)
+    if shift > POSE_AHEAD_CM:
+        dx, dy = dx * POSE_AHEAD_CM / shift, dy * POSE_AHEAD_CM / shift
+    return Pose(pose.x + dx, pose.y + dy, pose.std, pose.t, pose.dh)
 
 
 class Brain:
