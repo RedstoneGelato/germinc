@@ -3,6 +3,8 @@ import base64
 import collections
 import json
 import math
+import multiprocessing
+import multiprocessing.connection
 import threading
 import time
 
@@ -855,6 +857,36 @@ def analyse_frame(rv, raw, t, compass):
     return detect(rv, res, t, compass), res
 
 
+def _vision_process(config_path, conn, cv_threads):
+    """One vision process: gets a camera picture over the pipe, sends back (t, Detections, seconds, error)."""
+    if cv_threads is not None:
+        cv2.setNumThreads(cv_threads)
+    try:
+        rv = RobotVision(config_path)
+    except Exception as e:
+        conn.send(("failed", repr(e)))
+        return
+    conn.send(("ready", None))
+    buf = bytearray()
+    while True:
+        try:
+            job = conn.recv()
+        except (EOFError, OSError):
+            return
+        t, compass, shape = job
+        size = int(np.prod(shape))
+        if len(buf) != size:
+            buf = bytearray(size)
+        conn.recv_bytes_into(buf)
+        raw = np.frombuffer(buf, np.uint8).reshape(shape)
+        start = time.perf_counter()
+        try:
+            det = analyse_frame(rv, raw, t, compass)[0]
+            conn.send((t, det, time.perf_counter() - start, None))
+        except Exception as e:
+            conn.send((t, None, time.perf_counter() - start, repr(e)))
+
+
 class VisionThread(threading.Thread):
     MAX_ERRORS = 10
     STARTUP_GRACE = 2.0
@@ -867,6 +899,11 @@ class VisionThread(threading.Thread):
         self.running = True
         self.compass = compass
         self.keep_frames = keep_frames
+        # keep_frames needs the masks and picture back, which only the thread workers hand out
+        self.use_processes = cfg.VISION_PROCESSES and not keep_frames
+        self._procs = []
+        if self.use_processes:
+            self._start_processes(config_path)
 
         self.rv = RobotVision(config_path)
         if self.rv.mode not in ("topdown", "radial"):
@@ -907,10 +944,80 @@ class VisionThread(threading.Thread):
         self._published = 0
         self._stats = {"captured": 0, "dropped": 0, "analyse_s": 0.0, "analysed": 0, "exposure_us": None}
 
-    def run(self):
-        # analyse_frame is mostly OpenCV/numpy, which let other threads run, so two pictures can be worked on at once
+    def _start_processes(self, config_path):
+        # spawn, not fork: the robot's other threads (IMU, motors, comms) are already running and fork copies their locks
+        ctx = multiprocessing.get_context("spawn")
+        self._idle = []
+        self._waiting = None             # newest picture that came in while every process was busy
+        self._dispatch = threading.Lock()
         for _ in range(max(1, cfg.VISION_WORKERS)):
-            threading.Thread(target=self._work, daemon=True).start()
+            ours, theirs = ctx.Pipe()
+            proc = ctx.Process(target=_vision_process, args=(config_path, theirs, cfg.VISION_CV_THREADS), daemon=True)
+            proc.start()
+            theirs.close()
+            self._procs.append((proc, ours))
+
+    def _send(self, conn, job):
+        raw, t, compass = job
+        try:
+            conn.send((t, compass, raw.shape))
+            conn.send_bytes(np.ascontiguousarray(raw).reshape(-1))     # flat: send_bytes sizes a 3-D array by its rows
+        except (OSError, ValueError) as e:
+            if self.running:
+                self._failed(e)
+
+    def _hand_out(self, raw, t):
+        job = (raw, t, self.compass())
+        with self._dispatch:
+            if not self._idle:
+                if self._waiting is not None:
+                    self._stats["dropped"] += 1
+                self._waiting = job
+                return
+            conn = self._idle.pop()
+        self._send(conn, job)
+
+    def _collect(self):
+        conns = [conn for _, conn in self._procs]
+        while self.running and conns:
+            for conn in multiprocessing.connection.wait(conns, timeout=0.2):
+                try:
+                    msg = conn.recv()
+                except (EOFError, OSError):
+                    conns.remove(conn)
+                    if self.running:
+                        self._failed(RuntimeError("a vision process stopped"))
+                    continue
+                if msg[0] == "failed":
+                    conns.remove(conn)
+                    self._failed(RuntimeError(f"vision process could not start: {msg[1]}"))
+                    continue
+                if msg[0] != "ready":
+                    t, det, seconds, error = msg
+                    if error is not None:
+                        self._failed(RuntimeError(error))
+                    else:
+                        self._stats["analyse_s"] += seconds
+                        self._stats["analysed"] += 1
+                        self._errors = 0
+                        self._publish(det, None, t)
+                with self._dispatch:
+                    job, self._waiting = self._waiting, None
+                    if job is None:
+                        self._idle.append(conn)
+                if job is not None:
+                    self._send(conn, job)
+        if not conns and self.running:
+            print("[vision] no vision processes left - stopping the camera thread")
+            self.running = False
+
+    def run(self):
+        if self.use_processes:
+            threading.Thread(target=self._collect, daemon=True).start()
+        else:
+            # analyse_frame is mostly OpenCV/numpy, which let other threads run, so two pictures can be worked on at once
+            for _ in range(max(1, cfg.VISION_WORKERS)):
+                threading.Thread(target=self._work, daemon=True).start()
         report_t = time.monotonic()
         while self.running:
             try:
@@ -925,11 +1032,14 @@ class VisionThread(threading.Thread):
                     self._failed(e)
                     time.sleep(0.05)
                 continue
-            with self._new:
-                if self._todo is not None:
-                    self._stats["dropped"] += 1
-                self._todo = (raw, time.monotonic())
-                self._new.notify()
+            if self.use_processes:
+                self._hand_out(raw, time.monotonic())
+            else:
+                with self._new:
+                    if self._todo is not None:
+                        self._stats["dropped"] += 1
+                    self._todo = (raw, time.monotonic())
+                    self._new.notify()
             self._stats["captured"] += 1
             now = time.monotonic()
             if now - report_t >= self.REPORT_EVERY:
@@ -954,17 +1064,20 @@ class VisionThread(threading.Thread):
             self._stats["analyse_s"] += time.perf_counter() - start
             self._stats["analysed"] += 1
             self._errors = 0
-            with self.cond:
-                if t <= self._published_t:      # another worker already handed out a newer picture
-                    continue
-                self._published_t = t
-                self.detections = det
-                self.last_res = res if self.keep_frames else None
-                self.frame_id += 1
-                self.cond.notify_all()
-                self.last_frame_t = t
-                self.ready = True
-                self._published += 1
+            self._publish(det, res, t)
+
+    def _publish(self, det, res, t):
+        with self.cond:
+            if t <= self._published_t:      # another worker already handed out a newer picture
+                return
+            self._published_t = t
+            self.detections = det
+            self.last_res = res if self.keep_frames else None
+            self.frame_id += 1
+            self.cond.notify_all()
+            self.last_frame_t = t
+            self.ready = True
+            self._published += 1
 
     def _failed(self, e):
         self._errors += 1
@@ -974,6 +1087,14 @@ class VisionThread(threading.Thread):
             print(f"[vision] {self._errors} frames failed in a row - stopping the camera thread")
             self.running = False
             self._wake_workers()
+
+    def _stop_processes(self):
+        # terminate rather than send a stop message: the collector may be writing a picture into the same pipe
+        for proc, _ in self._procs:
+            proc.terminate()
+        for proc, _ in self._procs:
+            proc.join(timeout=1.0)
+        self._procs = []
 
     def _wake_workers(self):
         with self._new:
@@ -987,7 +1108,7 @@ class VisionThread(threading.Thread):
         busy_ms = 1000 * st["analyse_s"] / max(st["analysed"], 1)
         # camera fps well above vision fps = the Pi is the limit; camera fps low = exposure or sensor mode is
         print(f"[vision] camera {st['captured'] / seconds:.0f} fps, vision {self.fps:.0f} fps, "
-              f"{busy_ms:.1f} ms per picture x {cfg.VISION_WORKERS} workers, "
+              f"{busy_ms:.1f} ms per picture x {cfg.VISION_WORKERS} {'processes' if self.use_processes else 'threads'}, "
               f"{st['dropped']} pictures skipped, exposure {st['exposure_us']} us")
         st.update(captured=0, dropped=0, analyse_s=0.0, analysed=0)
 
@@ -1004,6 +1125,7 @@ class VisionThread(threading.Thread):
     def stop(self):
         self.running = False
         self._wake_workers()
+        self._stop_processes()
         try:
             self.cap.stop()
         except Exception:
