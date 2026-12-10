@@ -56,7 +56,7 @@ class Mover:
         self.turn_parked = False
 
     def step(self, desired_pos, desired_heading, compass, line, pose,
-             base_speed=cfg.BASE_SPEED, spd_min=0.2, spd_multi=None, dribbler_on=False, smooth=0.1):
+             base_speed=cfg.BASE_SPEED, spd_min=0.2, spd_multi=None, dribbler_on=False, smooth=0.1, max_accel=None):
         rot = self._rotation(wrap_pi(desired_heading - compass), dribbler_on)
         if spd_multi is None:
             spd_multi = distance_speed_multi(desired_pos, spd_min)
@@ -76,8 +76,8 @@ class Mover:
         if biggest > cfg.MOTOR_MAX:
             speeds = [m * cfg.MOTOR_MAX / biggest for m in speeds]
         speeds = tuple(int(m) for m in speeds)
-        if dribbler_on and not line.on_line:
-            speeds = self._limit_acceleration(speeds)
+        if (dribbler_on or max_accel) and not line.on_line:
+            speeds = self._limit_acceleration(speeds, cfg.DRIBBLE_MAX_ACCEL if dribbler_on else max_accel)
         self.last_speeds = speeds
         return speeds
 
@@ -117,8 +117,9 @@ class Mover:
         if self.parked and math.hypot(self.vel[0], self.vel[1]) < STILL_FRACTION * cfg.BASE_SPEED:
             self.vel = [0.0, 0.0]
 
-    def _limit_acceleration(self, speeds):
-        max_step = cfg.DRIBBLE_MAX_ACCEL * cfg.BASE_SPEED * cfg.CONTROL_PERIOD
+    def _limit_acceleration(self, speeds, max_accel):
+        """max_accel = biggest wheel speed change per second, in BASE_SPEEDs."""
+        max_step = max_accel * cfg.BASE_SPEED * cfg.CONTROL_PERIOD
         change = [new - old for new, old in zip(speeds, self.last_speeds)]
         biggest = max(abs(c) for c in change)
         if biggest <= max_step:

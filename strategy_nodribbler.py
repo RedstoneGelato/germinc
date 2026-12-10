@@ -9,7 +9,7 @@ from strategy import (ALIGN_TOL, ALIGN_TOL_PER_CM, BEHIND_DIST, OUT_MARGIN, PUSH
                       lead_ball, shot_open, unit)
 
 # ---- TUNE (cm)
-AIM_AT_GAP = True           # True = push toward the open part of the goal, False = always the goal centre
+AIM_AT_GAP = False          # True = push toward the open part of the goal, False = always the goal centre
 KICK_RANGE = 75.0           # kick only when the open shot is shorter than this
 PUSH_SPD = 1.0              # speed while pushing the ball, when no opponent is racing for it
 BEHIND_CLEAR = R + cfg.BALL_RADIUS + 6.0   # gap kept from the ball while going round it
@@ -18,6 +18,7 @@ LINE_UP_SLOW = 40.0         # cm from the spot behind the ball where lining up s
 LINE_UP_SPD_MIN = 0.4       # slowest lining-up speed, right at the spot
 FUNNEL = 1.0                # the spot behind the ball moves this many cm further back per cm the robot is off the line
 FUNNEL_MAX = 30.0
+MAX_ACCEL = 3.0             # biggest wheel speed change per second (x BASE_SPEED): lower = smoother, slower to react
 
 
 def get_behind(me, ball, aim, pushing=False):
@@ -42,7 +43,13 @@ def get_behind(me, ball, aim, pushing=False):
 
 class NoDribblerStriker(StrikerStrategy):
 
+    def update(self, world, compass, mate, line_touches):
+        out = super().update(world, compass, mate, line_touches)
+        self.speed = {**self.speed, "max_accel": MAX_ACCEL}
+        return out
+
     def attack(self, world, compass, me, ball):
+        was_pushing = self.phase.endswith("push")
         target, heading, _ = self._go_for_ball(world, me, ball)
         if self.phase in ("screen", "restart orbit"):
             return target, heading, False
@@ -50,7 +57,7 @@ class NoDribblerStriker(StrikerStrategy):
         centres = self.box_centres(world, me)
         b = lead_ball(me, ball, world.ball_vel)
         goal = best_aim(b, centres)[0] if AIM_AT_GAP else (0.0, field.ATTACK_GOAL_Y)
-        target, heading, self.phase = get_behind(me, b, choose_push_aim(b, goal), self.phase == "push")
+        target, heading, self.phase = get_behind(me, b, choose_push_aim(b, goal), was_pushing)
         if self.phase == "push":
             race = any(dist(c, ball) < dist(me, ball) + RACE_MARGIN for c in centres)
             self.speed = {"spd_multi": PUSH_MULTI if race else PUSH_SPD}
