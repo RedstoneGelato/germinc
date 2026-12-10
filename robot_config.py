@@ -16,13 +16,13 @@ GOAL_FROM_CAMERA = False
 VISION_CONFIG = "robot_vision_config.json"
 VISION_MAX_FPS = 120         # the HQ camera's 1332x990 mode tops out at 120 fps
 VISION_CV_THREADS = 1        # OpenCV threads per vision worker
-VISION_WORKERS = 2           # camera pictures analysed at the same time
-VISION_PROCESSES = True      # True = each worker is its own process (uses more CPU cores); test_drive/test_localisation always use threads
+VISION_WORKERS = 3           # camera pictures analysed at the same time
+VISION_PROCESSES = True      # True = each worker is its own process (uses more CPU cores)
 
 CONTROL_PERIOD = 0.01
 
 ROBOT_RADIUS = 11.0
-CAPTURE_ZONE = (-5.0, 5.0, ROBOT_RADIUS - 3.0, ROBOT_RADIUS + 4.0)   # TUNE in test_localisation.py
+CAPTURE_ZONE = (-5.0, 5.0, ROBOT_RADIUS - 3.0, ROBOT_RADIUS + 4.0)
 BALL_RADIUS = 2.1
 BALL_BLIND_RING = 2.0
 
