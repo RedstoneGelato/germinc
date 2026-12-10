@@ -15,7 +15,7 @@ GOAL_FROM_CAMERA = False
 
 VISION_CONFIG = "robot_vision_config.json"
 VISION_MAX_FPS = 120         # the HQ camera's 1332x990 mode tops out at 120 fps
-VISION_CV_THREADS = 2        # OpenCV threads per vision worker
+VISION_CV_THREADS = 1        # OpenCV threads per vision worker
 VISION_WORKERS = 4           # camera pictures analysed at the same time
 VISION_PROCESSES = True      # True = each worker is its own process (uses more CPU cores)
 
@@ -26,7 +26,7 @@ CAPTURE_ZONE = (-5.0, 5.0, ROBOT_RADIUS - 3.0, ROBOT_RADIUS + 4.0)
 BALL_RADIUS = 2.1
 BALL_BLIND_RING = 2.0
 
-ENEMY_DETECTION = True     # TUNE before each match: False when their robots look like the carpet
+ENEMY_DETECTION = False     # TUNE before each match: False when their robots look like the carpet
 
 LINE_TOUCH_SAFETY = 6.0
 MAX_OUT = ROBOT_RADIUS - LINE_TOUCH_SAFETY
@@ -68,6 +68,7 @@ class AttackRobot:               # the striker (main_attack.py)
         Motor(27, 1764227840, 1247),
     ]
     DRIBBLER = None   # None = no dribbler
+    NO_DRIBBLER_STRATEGY = True  # True = main_attack.py plays strategy_nodribbler.py (push the ball, never hold it)
     DRIBBLER_SPEED = 200000000   # TUNE: flip the sign if it spins the ball away
     KICKER_PIN = 17              # GPIO pin of the solenoid, None = no kicker
     KICK_PULSE = 0.05            # TUNE carefully: seconds the solenoid is powered

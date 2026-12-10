@@ -596,7 +596,7 @@ class SimBot(Robot):
     def __init__(self, body, rv, hw, code):
         self.imu = SimIMU(body)
         self.goal_switch = SimGoalSwitch(body)
-        self.motors = SimMotors(hw.DRIBBLER is not None)
+        self.motors = SimMotors(hw.DRIBBLER is not None and not (code is CURRENT_CODE and getattr(hw, "NO_DRIBBLER_STRATEGY", False)))
         self.kicker = None if hw.KICKER_PIN is None else SimKicker(hw.KICK_COOLDOWN)
         self.pcb = SimPCB()
         self.comms = SimComms()
