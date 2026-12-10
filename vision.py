@@ -445,7 +445,7 @@ WHITE_BODY_MARGIN = OBSTACLE_LINE_MARGIN_FAR
 WHITE_GRID_PPC = 1.0
 assert LINE_MAX_RANGE + WHITE_BODY_KERNEL >= OBSTACLE_MAX_RANGE + 2 * cfg.ROBOT_RADIUS, "white grid must cover the obstacle grid"
 
-Goal = collections.namedtuple("Goal", "near centre")
+Goal = collections.namedtuple("Goal", "near centre edges", defaults=(None,))
 Obstacle = collections.namedtuple("Obstacle", "near size centre", defaults=(None,))
 
 
@@ -479,6 +479,13 @@ def _nearest_point(view, contours):
     x, y = view.to_cm(points[:, 0], points[:, 1])
     i = int(np.argmin(x * x + y * y))
     return [float(x[i]), float(y[i])]
+
+
+def _bearing_span(x, y, near):
+    """Bearings (rad, robot frame) of the two angular ends of the points, lowest angle first."""
+    mid = math.atan2(near[1], near[0])
+    rel = _wrap_angles(np.arctan2(y, x) - mid)
+    return (mid + float(rel.min()), mid + float(rel.max()))
 
 
 def _robot_centre(view, contour, near):
@@ -728,7 +735,8 @@ def _goals(rv, masks):
             points = np.vstack([c.reshape(-1, 2) for c in contours]).astype(np.float32)
             gx, gy = rv.to_cm(points[:, 0], points[:, 1])
             centre = [float(gx.min() + gx.max()) / 2.0, float(gy.min() + gy.max()) / 2.0]
-            found[name] = Goal(_nearest_point(rv, contours), centre)
+            near = _nearest_point(rv, contours)
+            found[name] = Goal(near, centre, _bearing_span(gx, gy, near))
     return found
 
 

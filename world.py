@@ -265,6 +265,10 @@ GOAL_SIGMA = 6.0
 GOAL_SIGMA_PER_CM = 0.12
 GOAL_OUTLIER = 0.005
 GOAL_X_DEADBAND = 3.0
+GOAL_EDGES = True
+GOAL_EDGE_SIGMA = math.radians(5.0)
+GOAL_EDGE_OUTLIER = 0.1
+GOAL_WALL_T = 2.0                # TUNE: cm thickness of the goal's side and back walls
 WALL_SIGMA = 5.0
 WALL_OUTLIER = 0.2
 WALL_MAX_RANGE = 250.0
@@ -411,6 +415,17 @@ class Localiser:
         err2 = (ex - near_rel[0]) ** 2 + (ey - near_rel[1]) ** 2
         self.logw += np.log(np.exp(-err2 / (2 * sigma ** 2)) + GOAL_OUTLIER)
 
+    def correct_goal_edges(self, edges, goal_y):
+        gw = field.GOAL_W / 2 + GOAL_WALL_T
+        back = goal_y + math.copysign(field.GOAL_DEPTH + GOAL_WALL_T, goal_y)
+        cx = np.array([-gw, gw, -gw, gw])
+        cy = np.array([goal_y, goal_y, back, back])
+        mid = np.arctan2(goal_y - self.p[:, 1], -self.p[:, 0])[:, None]
+        rel = wrap_pi(np.arctan2(cy[None, :] - self.p[:, 1:2], cx[None, :] - self.p[:, 0:1]) - mid)
+        for expected, seen in ((mid[:, 0] + rel.min(axis=1), edges[0]), (mid[:, 0] + rel.max(axis=1), edges[1])):
+            err = wrap_pi(expected - seen)
+            self.logw += np.log(np.exp(-err * err / (2 * GOAL_EDGE_SIGMA ** 2)) + GOAL_EDGE_OUTLIER)
+
     def correct_walls(self, ranges, angles_rel, sensor_radius=0.0):
         for r, a in zip(ranges, angles_rel):
             if r is None or r <= 0 or r > WALL_MAX_RANGE:
@@ -506,7 +521,8 @@ class Localiser:
         self.dh = self.dh_base = 0.0
         self._coarse.clear()
 
-    def update(self, t, line_pts_rel, attack_near_rel=None, own_near_rel=None, walls=None):
+    def update(self, t, line_pts_rel, attack_near_rel=None, own_near_rel=None, walls=None,
+               attack_edges=None, own_edges=None):
         dt = 0.0 if self._last_t is None else t - self._last_t
         self._last_t = t
         self.predict(dt)
@@ -516,6 +532,8 @@ class Localiser:
             own_near_rel = None if own_near_rel is None else rotate(own_near_rel, self.dh)
             if walls is not None:
                 walls = (walls[0], [a + self.dh for a in walls[1]])
+            attack_edges = None if attack_edges is None else (attack_edges[0] + self.dh, attack_edges[1] + self.dh)
+            own_edges = None if own_edges is None else (own_edges[0] + self.dh, own_edges[1] + self.dh)
         turn = self.coarse_heading(line_pts_rel, attack_near_rel, own_near_rel) if HEADING_FIX else 0.0
         if turn:
             line_pts_rel = rotate_points(line_pts_rel, turn)
@@ -523,12 +541,18 @@ class Localiser:
             own_near_rel = None if own_near_rel is None else rotate(own_near_rel, turn)
             if walls is not None:
                 walls = (walls[0], [a + turn for a in walls[1]])
+            attack_edges = None if attack_edges is None else (attack_edges[0] + turn, attack_edges[1] + turn)
+            own_edges = None if own_edges is None else (own_edges[0] + turn, own_edges[1] + turn)
 
         self.correct_lines(line_pts_rel)
         if attack_near_rel is not None:
             self.correct_goal(attack_near_rel, field.ATTACK_GOAL_Y)
         if own_near_rel is not None:
             self.correct_goal(own_near_rel, field.OWN_GOAL_Y)
+        if GOAL_EDGES and attack_edges is not None:
+            self.correct_goal_edges(attack_edges, field.ATTACK_GOAL_Y)
+        if GOAL_EDGES and own_edges is not None:
+            self.correct_goal_edges(own_edges, field.OWN_GOAL_Y)
         if walls is not None:
             self.correct_walls(*walls)
 
@@ -618,7 +642,9 @@ class LocalisationThread(threading.Thread):
             det.t, rotate_points(det.line_pts, c),
             None if g_att is None else rotate(g_att.near, c),
             None if g_own is None else rotate(g_own.near, c),
-            self.walls)
+            self.walls,
+            None if g_att is None or g_att.edges is None else (g_att.edges[0] + c, g_att.edges[1] + c),
+            None if g_own is None or g_own.edges is None else (g_own.edges[0] + c, g_own.edges[1] + c))
         with self.lock:
             self.pose = Pose(x, y, std, det.t, self.loc.dh)
 
