@@ -19,6 +19,8 @@ BITS = {name: 1 << i for i, name in enumerate(COLOURS)}
 COLOUR_BITS = (1 << len(COLOURS)) - 1
 FAR_ORANGE_BIT = 1 << len(COLOURS)   # hsv "orange_far": counts as orange only beyond FAR_BALL_CM
 FAR_BALL_CM = 45.0                   # TUNE: cm from the robot centre where orange_far starts counting
+NEAR_YELLOW_BIT = 1 << (len(COLOURS) + 1)   # hue less than BALL_GOAL_HUE_GAP steps under yellow's lowest hue
+BALL_GOAL_HUE_GAP = 4                # TUNE: hue steps under yellow that count as goal colour for an orange blob in the goal
 ROTATIONS = {"90_CLOCKWISE": cv2.ROTATE_90_CLOCKWISE, "180": cv2.ROTATE_180,
              "90_COUNTERCLOCKWISE": cv2.ROTATE_90_COUNTERCLOCKWISE, "NONE": None}
 QUARTER_TURNS = (cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE)
@@ -252,7 +254,7 @@ class RobotVision:
         self.valid = self._valid_mask()
         self._far_keep = self._far_keep_mask()
         self._far_orange = self._far_orange_mask(config["hsv"])
-        self._colour_bits = np.full(self.valid.shape, COLOUR_BITS, np.uint8)
+        self._colour_bits = np.full(self.valid.shape, COLOUR_BITS | NEAR_YELLOW_BIT, np.uint8)
         self._bit_planes = {name: np.full(self.valid.shape, BITS[name], np.uint8) for name in COLOURS}
 
     def _build_colour_tables(self, hsv):
@@ -265,6 +267,9 @@ class RobotVision:
             low, high = hsv["orange_far"]["lo"], hsv["orange_far"]["hi"]
             for channel in range(3):
                 self._luts[channel, int(low[channel]):int(high[channel]) + 1] |= FAR_ORANGE_BIT
+        yellow_lo = int(hsv["yellow"]["lo"][0])
+        self._luts[0, max(yellow_lo - BALL_GOAL_HUE_GAP, 0):yellow_lo] |= NEAR_YELLOW_BIT
+        self._luts[1:, :] |= NEAR_YELLOW_BIT
 
     def _setup_geometry(self, config, seen):
         lens, topdown, radial = config.get("lens"), config.get("topdown"), config.get("radial")
@@ -352,7 +357,7 @@ class RobotVision:
             return None
         far = np.full(self.valid.shape, 255, np.uint8)
         cv2.circle(far, self.centre_px(), int(pixels[thin[0]]), 0, -1)
-        keep_bits = 0
+        keep_bits = NEAR_YELLOW_BIT
         for name in RADIAL_KEEP_BITS:
             keep_bits |= BITS[name]
         return cv2.bitwise_and(far, keep_bits)
@@ -422,6 +427,11 @@ class RobotVision:
 # TUNE: areas in cm^2, distances in cm
 BALL_MIN_AREA = 2.0
 BALL_MIN_PX = 3
+BALL_GOAL_GAP_PX = 1        # px: orange pixels this close to yellow are dropped in the second try of a blob in the goal
+BALL_GOAL_MIN_W = 0.45      # width across the view of an orange blob in the yellow goal, in ball diameters
+BALL_GOAL_MAX_W = 1.5
+BALL_GOAL_FILL = 0.5        # share of its smallest rotated box an orange blob in the yellow goal must fill
+BALL_GOAL_YELLOWISH = 0.7   # most share of yellowish orange pixels (NEAR_YELLOW_BIT) in an orange blob in the yellow goal
 GOAL_MIN_AREA = 15.0
 GREEN_MIN_AREA = 30.0
 FIELD_MIN_AREA = 600.0
@@ -696,18 +706,80 @@ def _big_contours(mask, min_area, approx=cv2.CHAIN_APPROX_NONE):
     return [c for c in contours if cv2.contourArea(c) >= min_area]
 
 
-def _ball(rv, orange):
+def _tangential_width_cm(bx, by):
+    mid = math.atan2(float(by.mean()), float(bx.mean()))
+    rel = _wrap_angles(np.arctan2(by, bx) - mid)
+    return float(rel.max() - rel.min()) * float(np.hypot(bx, by).mean())
+
+
+def _goal_ball_score(rv, blob, offset, yellowish):
+    """How ball-like an orange blob in the yellow goal is (higher is better), or None when it can't be the ball:
+    it must be as wide as a ball across the view, solid, and not mostly yellowish orange (shaded goal colour)."""
+    ys, xs = np.nonzero(blob)
+    if len(xs) < max(BALL_MIN_PX, _area_px(rv, BALL_MIN_AREA)):
+        return None
+    share = np.count_nonzero(yellowish[ys, xs]) / len(xs)
+    if share > BALL_GOAL_YELLOWISH:
+        return None
+    box_w, box_h = cv2.minAreaRect(np.stack([xs, ys], axis=1).astype(np.float32))[1]
+    if len(xs) < BALL_GOAL_FILL * (box_w + 1) * (box_h + 1):
+        return None
+    bx, by = rv.to_cm(xs.astype(np.float32) + offset[0], ys.astype(np.float32) + offset[1])
+    width = _tangential_width_cm(bx, by) / (2 * cfg.BALL_RADIUS)
+    if not BALL_GOAL_MIN_W <= width <= BALL_GOAL_MAX_W:
+        return None
+    return -share - abs(width - 1.0)
+
+
+def _goal_zone(rv, yellow):
+    contours = _big_contours(yellow, _area_px(rv, GOAL_MIN_AREA), cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    zone = np.zeros_like(yellow)
+    for contour in contours:
+        cv2.fillConvexPoly(zone, cv2.convexHull(contour), 255)
+    return zone
+
+
+def _ball(rv, orange, yellow, colour_labels):
+    """Nearest point of the ball blob. Orange blobs outside the yellow goal win over those in it; the biggest wins
+    outside. In the goal, each blob is tried whole and then without its yellowish pixels and pixels next to yellow,
+    and the best _goal_ball_score wins."""
     x, y, w, h = cv2.boundingRect(orange)
     if w == 0:
         return None
     n, labels, stats, _ = cv2.connectedComponentsWithStats(orange[y:y + h, x:x + w], connectivity=8)
-    if n < 2:
+    big = [i for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] >= max(BALL_MIN_PX, _area_px(rv, BALL_MIN_AREA))]
+    if not big:
         return None
-    biggest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-    if stats[biggest, cv2.CC_STAT_AREA] < max(BALL_MIN_PX, _area_px(rv, BALL_MIN_AREA)):
-        return None
-    points = cv2.findNonZero((labels == biggest).astype(np.uint8)).reshape(-1, 2).astype(np.float32) + (x, y)
-    bx, by = rv.to_cm(points[:, 0], points[:, 1])
+    gap = _square(2 * BALL_GOAL_GAP_PX + 1)
+    zone = _goal_zone(rv, yellow)
+    zone = None if zone is None else cv2.dilate(zone, gap)[y:y + h, x:x + w] > 0
+    boxes = {i: (slice(stats[i, 1], stats[i, 1] + stats[i, 3]), slice(stats[i, 0], stats[i, 0] + stats[i, 2])) for i in big}
+    in_goal = {i: zone is not None and bool(zone[boxes[i]][labels[boxes[i]] == i].any()) for i in big}
+    outside = [i for i in big if not in_goal[i]]
+    if outside:
+        i = max(outside, key=lambda i: stats[i, cv2.CC_STAT_AREA])
+        ball, best_i = labels[boxes[i]] == i, i
+    else:
+        yellowish = (colour_labels[y:y + h, x:x + w] & NEAR_YELLOW_BIT) > 0
+        not_goal = ~((cv2.dilate(yellow, gap)[y:y + h, x:x + w] > 0) | yellowish)
+        ball, best_i, best = None, None, None
+        for i in big:
+            box = boxes[i]
+            offset = (x + box[1].start, y + box[0].start)
+            whole = labels[box] == i
+            for blob in (whole, whole & not_goal[box]):
+                score = _goal_ball_score(rv, blob, offset, yellowish[box])
+                if score is not None:
+                    if best is None or score > best:
+                        ball, best_i, best = blob, i, score
+                    break
+        if ball is None:
+            return None
+    ys, xs = np.nonzero(ball)
+    box = boxes[best_i]
+    bx, by = rv.to_cm(xs.astype(np.float32) + x + box[1].start, ys.astype(np.float32) + y + box[0].start)
     nearest = int(np.argmin(bx * bx + by * by))
     return [float(bx[nearest]), float(by[nearest])]
 
@@ -760,7 +832,8 @@ def _line_points(rv, white, white_robots):
 
 
 def _uncoloured(rv, labels, field_area):
-    uncoloured = cv2.bitwise_and(field_area, cv2.threshold(labels, 0, 255, cv2.THRESH_BINARY_INV)[1])
+    colour = labels & COLOUR_BITS
+    uncoloured = cv2.bitwise_and(field_area, cv2.threshold(colour, 0, 255, cv2.THRESH_BINARY_INV)[1])
     x1, y1, x2, y2 = rv.ignore_box
     pad = int(round(OBSTACLE_BODY_MARGIN * rv.px_per_cm))
     uncoloured[max(y1 - pad, 0):y2 + pad, max(x1 - pad, 0):x2 + pad] = 0
@@ -837,7 +910,7 @@ def detect(rv, res, t, compass):
     near_field = _grown_field(rv, field_area, det.hull_px) if det.field_visible else rv.valid
 
     orange = cv2.bitwise_and(masks["orange"], near_field)
-    det.ball = _ball(rv, orange)
+    det.ball = _ball(rv, orange, masks["yellow"], res.labels)
     det.goals.update(_goals(rv, masks))
 
     white = cv2.bitwise_and(cv2.bitwise_and(masks["white"], near_field), _range_mask(rv, near_field.shape))
