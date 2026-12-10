@@ -10,7 +10,7 @@ import traceback
 
 import robot_config as cfg
 from motion import Mover
-from world import World, goal_colour_from_view, heading_from_goals, own_goal_ahead
+from world import Pose, World, goal_colour_from_view, heading_from_goals, own_goal_ahead
 from utils import other_goal, wrap_pi
 
 # TUNE
@@ -23,6 +23,7 @@ STATUS_PERIOD = 1.0
 STATE_FILE = "/dev/shm/germinc_state.json"   # RAM disk: survives a program restart, cleared on reboot
 STATE_MAX_AGE = 30.0
 CAM_HEADING_WRONG = math.radians(100)
+POSE_AHEAD_MAX = 0.3     # TUNE: s, longest camera delay the pose is moved forward over
 CAM_VOTES_PAUSED = 20
 CAM_VOTES_RUNNING = 50
 LED_STEP = 50
@@ -259,6 +260,14 @@ class CameraWatch:
         return now - self.t > CAMERA_BLIND
 
 
+def pose_now(pose, vel):
+    """The pose moved on by the robot's velocity (cm/s) over the time since its camera picture was taken."""
+    if vel is None or not pose.confident:
+        return pose
+    dt = min(max(time.monotonic() - pose.t, 0.0), POSE_AHEAD_MAX)
+    return Pose(pose.x + vel[0] * dt, pose.y + vel[1] * dt, pose.std, pose.t, pose.dh)
+
+
 class Brain:
     idle_state = {"bot active": 0}
 
@@ -304,6 +313,8 @@ class Brain:
         world = bot.world
         ir = bot.pcb.ir_snapshot() if hasattr(bot.pcb, "ir_snapshot") else None
         world.update(frame_id, det, pose, bot.attack, mate, ir, colours, compass, bot.mover.vel)
+        # ball and obstacles above are placed with the pose of their picture; where to drive from uses the pose now
+        pose = world.pose = pose_now(pose, getattr(getattr(bot.loc, "loc", None), "vel", None))
         line = world.line
 
         desired_pos, desired_heading, dribbler_on = strategy.update(world, compass, mate, line.touches)
@@ -328,7 +339,7 @@ class Brain:
         line_text = "ON " + line.source if line.on_line else "off"
         self.status = (f"botstate={strategy.botstate} {strategy.phase} ball:{strategy.possession or '-'} line={line_text} "
                        f"pos=({pose.x:.0f},{pose.y:.0f})+-{pose.std:.0f} ball={world.ball}({world.ball_source}) "
-                       f"goals={world.goal_source}")
+                       f"goals={world.goal_source} cam delay={1000 * (time.monotonic() - pose.t):.0f}ms")
 
     def extra_state(self):
         return {}

@@ -15,8 +15,8 @@ GOAL_FROM_CAMERA = False
 
 VISION_CONFIG = "robot_vision_config.json"
 VISION_MAX_FPS = 120         # the HQ camera's 1332x990 mode tops out at 120 fps
-VISION_CV_THREADS = 1        # OpenCV threads per vision worker
-VISION_WORKERS = 4           # camera pictures analysed at the same time
+VISION_CV_THREADS = 2        # OpenCV threads per vision worker
+VISION_WORKERS = 2           # camera pictures analysed at the same time
 VISION_PROCESSES = True      # True = each worker is its own process (uses more CPU cores)
 
 CONTROL_PERIOD = 0.01

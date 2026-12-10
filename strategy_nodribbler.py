@@ -13,18 +13,26 @@ AIM_AT_GAP = True           # True = push toward the open part of the goal, Fals
 KICK_RANGE = 75.0           # kick only when the open shot is shorter than this
 PUSH_SPD = 1.0              # speed while pushing the ball, when no opponent is racing for it
 BEHIND_CLEAR = R + cfg.BALL_RADIUS + 6.0   # gap kept from the ball while going round it
+KEEP_PUSH_TOL = 2.0         # once pushing, keep pushing until this many times further off the line
+LINE_UP_SLOW = 40.0         # cm from the spot behind the ball where lining up starts to slow down
+LINE_UP_SPD_MIN = 0.4       # slowest lining-up speed, right at the spot
+FUNNEL = 1.0                # the spot behind the ball moves this many cm further back per cm the robot is off the line
+FUNNEL_MAX = 30.0
 
 
-def get_behind(me, ball, aim):
-    """Target, heading and phase: "push" when on the line aim -> ball behind the ball, else "get behind"."""
+def get_behind(me, ball, aim, pushing=False):
+    """Target, heading and phase: "push" when on the line aim -> ball behind the ball, else "get behind".
+    pushing = it was already pushing: the line it must stay on is KEEP_PUSH_TOL times wider."""
     u = unit((aim[0] - ball[0], aim[1] - ball[1]))
     rx, ry = me[0] - ball[0], me[1] - ball[1]
     along = rx * u[0] + ry * u[1]
     perp = -rx * u[1] + ry * u[0]
     heading = heading_for(u)
-    if along < -R * 0.6 and abs(perp) <= ALIGN_TOL + ALIGN_TOL_PER_CM * (-along):
+    tol = (ALIGN_TOL + ALIGN_TOL_PER_CM * (-along)) * (KEEP_PUSH_TOL if pushing else 1.0)
+    if along < -R * (0.3 if pushing else 0.6) and abs(perp) <= tol:
         return [ball[0] + u[0] * PUSH_DIST, ball[1] + u[1] * PUSH_DIST], heading, "push"
-    behind = clamp_in_field([ball[0] - u[0] * BEHIND_DIST, ball[1] - u[1] * BEHIND_DIST], OUT_MARGIN)
+    back = BEHIND_DIST + min(FUNNEL * abs(perp), FUNNEL_MAX)
+    behind = clamp_in_field([ball[0] - u[0] * back, ball[1] - u[1] * back], OUT_MARGIN)
     if along > -R * 0.6 and dist(me, ball) < BEHIND_CLEAR:
         side = 1.0 if perp >= 0 else -1.0
         step = [me[0] - u[1] * side * 20.0 - u[0] * 10.0, me[1] + u[0] * side * 20.0 - u[1] * 10.0]
@@ -42,13 +50,13 @@ class NoDribblerStriker(StrikerStrategy):
         centres = self.box_centres(world, me)
         b = lead_ball(me, ball, world.ball_vel)
         goal = best_aim(b, centres)[0] if AIM_AT_GAP else (0.0, field.ATTACK_GOAL_Y)
-        target, heading, self.phase = get_behind(me, b, choose_push_aim(b, goal))
+        target, heading, self.phase = get_behind(me, b, choose_push_aim(b, goal), self.phase == "push")
         if self.phase == "push":
             race = any(dist(c, ball) < dist(me, ball) + RACE_MARGIN for c in centres)
             self.speed = {"spd_multi": PUSH_MULTI if race else PUSH_SPD}
             nav = b
         else:
-            self.speed = {"spd_multi": 1.0}
+            self.speed = {"spd_multi": min(1.0, LINE_UP_SPD_MIN + dist(me, target) / LINE_UP_SLOW)}
             nav = target
         wp = self.avoid(me, nav, centres, ignore_near=b)
         if wp is not nav:
