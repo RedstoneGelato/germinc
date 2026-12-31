@@ -15,11 +15,10 @@ from strategy import GoalieStrategy  # noqa: E402
 
 
 class GoalieBrain(Brain):
+    """The goalie's loop: common.Brain with the goalie strategy."""
+
     def __init__(self, bot, log=print):
         super().__init__(bot, GoalieStrategy(has_dribbler=bot.motors.has_dribbler), log)
-
-    def extra_state(self):
-        return {"clear": getattr(self.strategy, "clear_plan", None)}
 
 
 if __name__ == "__main__":

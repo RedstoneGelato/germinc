@@ -1,7 +1,8 @@
 """Test one part of the robot on its own, without the robot program. Run on the Pi:
 
     python3 test_parts.py imu         print the compass heading (radians) 100 times a second
-    python3 test_parts.py pcb         print the 32 line sensor readings; type a number + Enter to set the LED brightness
+    python3 test_parts.py colour      print the 32 line sensor readings; type a number + Enter to set the LED brightness
+    python3 test_parts.py ir          print the 12 IR sensor readings (the ball gives the highest ones)
     python3 test_parts.py solenoid    fire the kicker each time you press Enter
     python3 test_parts.py motor       calibrate motor drivers and spin them by typed commands
     python3 test_parts.py odometry    drive forward for a set time and print how far the wheel encoders say it went
@@ -15,17 +16,7 @@ import sys
 import time
 
 # ---- solenoid
-SOLENOID_PIN = 17
 SOLENOID_PULSE = 0.05        # seconds the solenoid is powered. Change carefully: long pulses overheat it
-
-# ---- pcb (the STM32 board with the line sensors and LEDs)
-PCB_I2C_BUS = 1
-PCB_I2C_ADDR = 0x64
-PCB_READ_COLOURS = 0x01
-PCB_SET_BRIGHTNESS = 0x03
-PCB_SENSOR_COUNT = 32
-PCB_REPLY_DELAY = 0.02       # seconds between asking and reading the answer
-PCB_READ_RETRIES = 3
 
 # ---- motor
 MOTOR_FIRMWARE = 3           # the driver firmware version this script knows
@@ -56,64 +47,41 @@ def imu():
         time.sleep(0.01)
 
 
-# ==================================== pcb ====================================
-def pcb_read_colours(bus):
-    from smbus2 import i2c_msg
-    last_error = None
-    for _ in range(PCB_READ_RETRIES):
+# ==================================== the two sensor boards ====================================
+def print_readings(board):
+    """Prints the readings again and again. The addresses and commands of the boards are in robot_config.py."""
+    print(f"Reading the {board.name} PCB at 0x{board.address:02X}")
+    while True:
+        typed = typed_line()
         try:
-            bus.write_byte(PCB_I2C_ADDR, PCB_READ_COLOURS)
-            time.sleep(PCB_REPLY_DELAY)
-            reply = i2c_msg.read(PCB_I2C_ADDR, PCB_SENSOR_COUNT * 2)
-            bus.i2c_rdwr(reply)
-            data = bytes(reply)
-            if len(data) == PCB_SENSOR_COUNT * 2:       # two bytes per sensor, low byte first
-                return [data[2 * i] | (data[2 * i + 1] << 8) for i in range(PCB_SENSOR_COUNT)]
+            if typed is not None and typed.isnumeric() and board.name == "Colour":
+                board.set_brightness(int(typed))
+                board.update()
+            print(board.read())
         except OSError as e:
-            last_error = e
-            time.sleep(PCB_REPLY_DELAY)
-    raise IOError(f"PCB did not answer after {PCB_READ_RETRIES} tries: {last_error}")
+            print(e)
+        time.sleep(0.05)
 
 
-def pcb_set_brightness(bus, value):
-    value = int(max(0, min(65535, value)))
-    bus.write_i2c_block_data(PCB_I2C_ADDR, PCB_SET_BRIGHTNESS, [value & 0xFF, (value >> 8) & 0xFF])
+def colour():
+    from hardware import ColourPCBThread
+    print("Type a brightness (0-65535) + Enter.")
+    print_readings(ColourPCBThread())
 
 
-def pcb():
-    from smbus2 import SMBus
-    try:
-        bus = SMBus(PCB_I2C_BUS)
-    except FileNotFoundError:
-        sys.exit(f"Could not open /dev/i2c-{PCB_I2C_BUS}.")
-    print(f"Reading the PCB at 0x{PCB_I2C_ADDR:02X} on I2C bus {PCB_I2C_BUS}. Type a brightness (0-65535) + Enter.\n")
-    try:
-        while True:
-            typed = typed_line()
-            if typed is not None and typed.isnumeric():
-                pcb_set_brightness(bus, int(typed))
-            print(pcb_read_colours(bus))
-            print("------------------------------")
-            time.sleep(0.05)
-    finally:
-        bus.close()
+def ir():
+    from hardware import IRPCBThread
+    print_readings(IRPCBThread())
 
 
-# ==================================== solenoid ====================================
 def solenoid():
-    from gpiozero import OutputDevice
-    pin = OutputDevice(SOLENOID_PIN, active_high=True, initial_value=False)
+    from hardware import IRPCBThread
+    board = IRPCBThread()
     print("Press ENTER to fire the solenoid.")
-    try:
-        while True:
-            input()
-            print("KICK")
-            pin.on()
-            time.sleep(SOLENOID_PULSE)
-            pin.off()
-    finally:
-        pin.off()
-        pin.close()
+    while True:
+        input()
+        print("KICK")
+        board.fire(SOLENOID_PULSE)
 
 
 # ==================================== motor ====================================
@@ -290,7 +258,7 @@ def odometry():
         motors.running = False
 
 
-TESTS = {"imu": imu, "pcb": pcb, "solenoid": solenoid, "motor": motor, "odometry": odometry}
+TESTS = {"imu": imu, "colour": colour, "ir": ir, "solenoid": solenoid, "motor": motor, "odometry": odometry}
 
 if __name__ == "__main__":
     if len(sys.argv) not in (2, 3) or sys.argv[1] not in TESTS:

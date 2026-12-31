@@ -65,6 +65,6 @@ Done. Next:
   1. sudo reboot                          (I2C and the new groups need it)
   2. source $VENV/bin/activate && cd $CODE_DIR
   3. python3 test_camera.py               -> calibrate and "Generate config file" (robot_vision_config.json, per robot)
-  4. i2cdetect -y 1                       -> motor drivers, IMU and PCB should all show up
+  4. i2cdetect -y 1                       -> motor drivers, IMU, colour PCB and IR PCB should all show up
   5. bash setup.sh attack|defense         (again, once calibrated: installs the autostart service)
 EOF

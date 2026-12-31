@@ -1,4 +1,4 @@
-"""Everything that talks to the electronics, one thread each: compass (IMU), sensor board (PCB), motors, kicker.
+"""Everything that talks to the electronics, one thread each: compass (IMU), colour PCB, IR PCB, motors, kicker.
 Only runs on the Pi. hw below = robot_config.AttackRobot or robot_config.DefenseRobot."""
 import math
 import threading
@@ -16,7 +16,11 @@ from utils import HeadingFilter, wrap_pi
 from world import Odometry
 
 
+# ======== The compass
 class IMUThread(threading.Thread):
+    """The compass (BNO085): reads the heading about 100 times a second. compass() gives it: 0 = towards the goal we
+    attack, turning left makes it bigger (radians)."""
+
     def __init__(self):
         super().__init__()
         self.daemon = True
@@ -31,10 +35,12 @@ class IMUThread(threading.Thread):
         self.ready = False
 
     def _open(self):
+        """Starts the sensor."""
         self.imu = BNO08X_I2C(self.i2c)
         self.imu.enable_feature(adafruit_bno08x.BNO_REPORT_GAME_ROTATION_VECTOR)
 
     def run(self):
+        """Reads the heading. After 20 errors in a row it starts the sensor again."""
         errors = 0
         while self.running:
             try:
@@ -64,168 +70,161 @@ class IMUThread(threading.Thread):
             time.sleep(0.01)
 
     def continue_from(self, compass):
+        """After a restart of the program: the robot faces this way now."""
         self.heading_offset = 0
         self.filter.continue_from(compass)
 
     def zero(self, facing=0.0):
+        """The robot faces this way now (0 = towards the goal we attack)."""
         self.heading_offset = self.heading - facing
 
     def compass(self):
+        """The heading, from -pi to pi."""
         return wrap_pi(self.heading - self.heading_offset)
 
 
-CARPET_READING = 4095     # no sensor reading = no line, so a missing PCB never looks like a line
-STALE_AFTER_ERRORS = 5
+# ======== The two sensor boards
+I2C_BUS = 1
+REPLY_DELAY = 0.02          # seconds a board needs between our question and its answer
+TRIES = 3                   # how often we try to reach a board ...
+RETRY_DELAY = 0.02          # ... and the seconds between the tries
+STALE_AFTER_ERRORS = 5      # errors in a row after which the old readings are dropped
+CARPET_READING = 4095       # the line sensor reading we use when the board does not answer: no line
 
 
-class PCBThread(threading.Thread):
-    def __init__(self):
+class SensorPCB(threading.Thread):
+    """What both sensor boards have in common: a thread that asks the board for its readings again and again.
+
+    snapshot() gives the newest readings, one per sensor."""
+
+    def __init__(self, name, address, read_command, sensor_count, no_answer):
         super().__init__()
         self.daemon = True
         self.running = True
+        self.ready = False              # True = the board answered the last question
 
-        self.ready = False
-        self.I2C_BUS = 1
-        self.I2C_ADDR = 0x64
-        self.CMD_READ_COLOURS = 0x01
-        self.CMD_SET_BRIGHTNESS = 0x03
-        self.CMD_READ_IR = 0x02
-        self.COLOUR_SENSOR_COUNT = cfg.LDR_COUNT
-        self.COLOUR_PACKET_SIZE = self.COLOUR_SENSOR_COUNT * 2
-        self.CMD_TO_RESPONSE_DELAY = 0.02
-        self.READ_RETRIES = 3
-        self.RETRY_DELAY = 0.02
-        self.bus = SMBus(self.I2C_BUS)
-        self.lock = threading.Lock()
-        self.bus_lock = threading.Lock()
+        self.name = name
+        self.address = address
+        self.read_command = read_command
+        self.sensor_count = sensor_count
+        self.no_answer = no_answer      # what snapshot() gives when the board does not answer
+        self.readings = no_answer
+        self.bus = SMBus(I2C_BUS)
+        self.lock = threading.Lock()    # one message at a time: a kick must not get in between
+        self.interrupted = False        # True = a kick was sent after our question
 
-        self.colours = [CARPET_READING] * self.COLOUR_SENSOR_COUNT
-        self.ir = None
-        self.ir_on = cfg.IR_ON_PCB
-        self._ir_errors = 0
-        self._ir_warned = False     # so the "not answering" message prints once, not on every retry
-        self.brightness_target = 0
-        self._brightness_sent = None
-
-    def _send_command(self, cmd):
-        self.bus.write_byte(self.I2C_ADDR, cmd)
-
-    def _read_raw(self, length):
-        msg = i2c_msg.read(self.I2C_ADDR, length)
-        self.bus.i2c_rdwr(msg)
-        return bytes(msg)
-
-    def _read_packet(self, cmd, length):
-        last_err = None
-
-        for _ in range(self.READ_RETRIES):
+    def read(self):
+        """Asks the board for its readings. Tries it TRIES times. Each reading comes as two bytes, the low one first."""
+        problem = None
+        for _ in range(TRIES):
             try:
-                with self.bus_lock:
-                    self._send_command(cmd)
-                    time.sleep(self.CMD_TO_RESPONSE_DELAY)
-                    data = self._read_raw(length)
-                if len(data) == length:
-                    return data
-
+                with self.lock:
+                    self.interrupted = False
+                    self.bus.write_byte(self.address, self.read_command)
+                time.sleep(REPLY_DELAY)
+                answer = i2c_msg.read(self.address, self.sensor_count * 2)
+                with self.lock:
+                    self.bus.i2c_rdwr(answer)
+                    interrupted = self.interrupted
+                if not interrupted:
+                    data = bytes(answer)
+                    return [data[2*i] | (data[2*i + 1] << 8) for i in range(self.sensor_count)]
             except OSError as e:
-                last_err = e
-                time.sleep(self.RETRY_DELAY)
+                problem = e
+                time.sleep(RETRY_DELAY)
+        raise IOError(f"no answer: {problem}")
 
-        raise IOError(f"Failed to read packet: {last_err}")
-
-    def _read_colours(self):
-        data = self._read_packet(self.CMD_READ_COLOURS, self.COLOUR_PACKET_SIZE)
-
-        values = []
-        for i in range(self.COLOUR_SENSOR_COUNT):
-            lo = data[2*i]
-            hi = data[2*i + 1]
-            values.append(lo | (hi << 8))
-
-        return values
-
-    def _read_ir(self):
-        data = self._read_packet(self.CMD_READ_IR, cfg.IR_COUNT * 2)
-        return [data[2*i] | (data[2*i + 1] << 8) for i in range(cfg.IR_COUNT)]
-
-    def _read_ir_or_none(self):
-        if not self.ir_on:
-            return None
-        try:
-            readings = self._read_ir()
-        except Exception as e:
-            self._ir_errors += 1
-            if self._ir_errors == STALE_AFTER_ERRORS:
-                self.ir_on = False      # each failed read costs ~0.1 s of line-sensor reads
-                if not self._ir_warned:
-                    self._ir_warned = True
-                    print(f"IR ring not answering ({e!r}) - playing without it until the next pause")
-            return None
-        self._ir_errors = 0
-        self._ir_warned = False
-        return readings
-
-    def retry_ir(self):
-        if cfg.IR_ON_PCB and not self.ir_on:
-            self.ir_on = True
-            self._ir_errors = 0
-
-    def set_brightness(self, value: float):
-        self.brightness_target = int(max(0.0, min(65535.0, value)))
-
-    def _write_brightness(self, val):
-        lo = val & 0xFF
-        hi = (val >> 8) & 0xFF
-        for _ in range(self.READ_RETRIES):
+    def write(self, command, data):
+        """Sends a command with some bytes. Tries it TRIES times. True = the board took it."""
+        for _ in range(TRIES):
             try:
-                with self.bus_lock:
-                    self.bus.write_i2c_block_data(self.I2C_ADDR, self.CMD_SET_BRIGHTNESS, [lo, hi])
-                self._brightness_sent = val
-                return
+                with self.lock:
+                    self.interrupted = True
+                    self.bus.write_i2c_block_data(self.address, command, data)
+                return True
             except OSError:
-                time.sleep(self.RETRY_DELAY)
+                time.sleep(RETRY_DELAY)
+        return False
+
+    def update(self):
+        """One loop of the thread."""
+        self.readings = self.read()
 
     def run(self):
+        """Reads the sensors again and again."""
         errors = 0
         while self.running:
             try:
-                target = self.brightness_target
-                if target != self._brightness_sent:
-                    self._write_brightness(target)
-                new_colours = self._read_colours()
-                new_ir = self._read_ir_or_none()
-                with self.lock:
-                    self.colours = new_colours
-                    self.ir = new_ir
+                self.update()
                 self.ready = True
+                if errors >= STALE_AFTER_ERRORS:
+                    print(f"{self.name} PCB answers again")
                 errors = 0
             except Exception as e:
+                self.ready = False
                 errors += 1
                 if errors == 1 or errors % 500 == 0:
-                    print(f"PCB I2C error ({errors} in a row): {e!r}")
+                    print(f"{self.name} PCB I2C error ({errors} in a row): {e!r}")
                 if errors == STALE_AFTER_ERRORS:
-                    with self.lock:
-                        self.colours = [CARPET_READING] * self.COLOUR_SENSOR_COUNT
-                        self.ir = None
-                self.ready = False
+                    self.readings = self.no_answer
             time.sleep(0.02)
 
         self.bus.close()
 
     def snapshot(self):
-        with self.lock:
-            return list(self.colours)
-
-    def ir_snapshot(self):
-        with self.lock:
-            return None if self.ir is None else list(self.ir)
+        """The newest readings."""
+        return self.readings
 
 
-MOTOR_CURRENT_LIMIT = 262144
-MOTOR_SPEED_LIMIT = 546133333
+class ColourPCBThread(SensorPCB):
+    """The colour board under the robot: the LDRs (line sensors, low = white) and the brightness of the LEDs."""
+
+    def __init__(self):
+        super().__init__("Colour", cfg.COLOUR_PCB_ADDRESS, cfg.COLOUR_READ_COMMAND, cfg.LDR_COUNT,
+                         [CARPET_READING] * cfg.LDR_COUNT)
+        self.brightness_target = 0
+        self._brightness_sent = None
+
+    def set_brightness(self, value: float):
+        """Brightness of the LEDs, 0 to 65535. The thread sends it."""
+        self.brightness_target = int(max(0.0, min(65535.0, value)))
+
+    def update(self):
+        """One loop of the thread: sends the brightness when it changed, then reads the LDRs."""
+        target = self.brightness_target
+        if target != self._brightness_sent and self.write(cfg.BRIGHTNESS_COMMAND, [target & 0xFF, target >> 8]):
+            self._brightness_sent = target
+        super().update()
+
+
+class IRPCBThread(SensorPCB):
+    """The IR board: the infrared sensors that see the ball, and the solenoid.
+
+    snapshot() is None when the board does not answer, or when IR_ON_PCB is False. The solenoid works either way."""
+
+    def __init__(self):
+        super().__init__("IR", cfg.IR_PCB_ADDRESS, cfg.IR_READ_COMMAND, cfg.IR_COUNT, None)
+
+    def update(self):
+        """One loop of the thread."""
+        if cfg.IR_ON_PCB:
+            super().update()
+
+    def fire(self, pulse):
+        """Fires the solenoid for pulse seconds. The board gets the time in milliseconds and has to switch
+        off by itself."""
+        if not self.write(cfg.KICK_COMMAND, [int(round(pulse * 1000))]):
+            print("KICK FAILED: the IR PCB does not answer")
+
+
+# ======== The motors
+MOTOR_CURRENT_LIMIT = 262144   # highest motor current, in units of the motor driver
+MOTOR_SPEED_LIMIT = 546133333  # highest motor speed, in units of the motor driver
 
 
 class MotorThread(threading.Thread):
+    """The four wheel motors and the dribbler. The others call set(), set_dribbler() and stop(). This thread sends the
+    speeds to the motor drivers all the time, and reads how fast the wheels really turn."""
 
     def __init__(self, motors, dribbler=None, dribbler_speed=0):
         super().__init__()
@@ -251,6 +250,7 @@ class MotorThread(threading.Thread):
         self._odom_errors = 0
 
     def _make_driver(self, addr, elec_offset, sincos_centre):
+        """Sets up one motor driver. The numbers come from robot_config.py."""
         m = PowerfulBLDCDriver(self.i2c, addr)
         m.set_current_limit_foc(MOTOR_CURRENT_LIMIT)
         m.set_id_pid_constants(1500, 200)
@@ -265,6 +265,7 @@ class MotorThread(threading.Thread):
         return m
 
     def run(self):
+        """Sends the speeds about 200 times a second."""
         errors = 0
         loops = 0
         while self.running:
@@ -284,6 +285,7 @@ class MotorThread(threading.Thread):
             time.sleep(0.005)
 
     def _read_encoders(self):
+        """Reads how fast the wheels turn and gives it to self.odometry (world.Odometry)."""
         try:
             measured = []
             for wheel in self.wheels:
@@ -301,6 +303,7 @@ class MotorThread(threading.Thread):
                 print(f"Encoder read error ({self._odom_errors} in a row): {e!r}")
 
     def set(self, speeds):
+        """The four wheel speeds: front-left, back-left, back-right, front-right."""
         self.speeds = tuple(speeds)
 
     def set_dribbler(self, on):
@@ -311,11 +314,13 @@ class MotorThread(threading.Thread):
         self.dribbler_speed = 0
 
 
+# ======== The kicker
 class Kicker:
+    """The solenoid on the IR board. kick() powers it for pulse seconds, but not again before cooldown seconds are
+    over."""
 
-    def __init__(self, pin, pulse, cooldown):
-        from gpiozero import OutputDevice
-        self.out = OutputDevice(pin, active_high=True, initial_value=False)
+    def __init__(self, ir_pcb, pulse, cooldown):
+        self.ir_pcb = ir_pcb
         self.pulse, self.cooldown = pulse, cooldown
         self.last = -1e9
 
@@ -323,21 +328,20 @@ class Kicker:
         return time.monotonic() - self.last >= self.cooldown
 
     def kick(self):
+        """Kicks. False when it was too soon."""
         if not self.ready():
             return False
         self.last = time.monotonic()
-        self.out.on()
-        threading.Timer(self.pulse, self.out.off).start()
+        # in the background, so that a board that does not answer never holds up the main loop
+        threading.Thread(target=self.ir_pcb.fire, args=(self.pulse,), daemon=True).start()
         return True
-
-    def close(self):
-        self.out.off()
-        self.out.close()
 
 
 def make_motors(hw):
+    """The motors of this robot."""
     return MotorThread(hw.DRIVE_MOTORS, hw.DRIBBLER, hw.DRIBBLER_SPEED)
 
 
-def make_kicker(hw):
-    return None if hw.KICKER_PIN is None else Kicker(hw.KICKER_PIN, hw.KICK_PULSE, hw.KICK_COOLDOWN)
+def make_kicker(hw, ir_pcb):
+    """The kicker of this robot, or None when it has none."""
+    return Kicker(ir_pcb, hw.KICK_PULSE, hw.KICK_COOLDOWN) if hw.HAS_KICKER else None

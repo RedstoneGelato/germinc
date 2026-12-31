@@ -17,14 +17,13 @@ from strategy_nodribbler import NoDribblerStriker  # noqa: E402
 
 
 class StrikerBrain(Brain):
-    idle_state = {"bot active": 0, "command": 1}
+    """The striker's loop: common.Brain with a striker strategy."""
+
+    push_home_only = True   # it only pushes back when it is pushed towards our own goal
 
     def __init__(self, bot, log=print):
         no_dribbler = getattr(cfg.AttackRobot, "NO_DRIBBLER_STRATEGY", False)
         super().__init__(bot, NoDribblerStriker() if no_dribbler else StrikerStrategy(), log)
-
-    def extra_state(self):
-        return {"command": self.strategy.command}
 
 
 if __name__ == "__main__":

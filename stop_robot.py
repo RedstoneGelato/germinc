@@ -1,5 +1,5 @@
-"""Safety stop: sets every motor to speed 0 and turns the PCB LEDs off. The boot service runs it whenever the
-robot program ends (the motor drivers keep their last speed otherwise). By hand:
+"""Safety stop: sets every motor to speed 0 and turns the LEDs of the colour PCB off. The boot service runs
+it whenever the robot program ends (the motor drivers keep their last speed otherwise). By hand:
 
     python3 stop_robot.py attack      (or defense)
 
@@ -10,8 +10,6 @@ import time
 from pathlib import Path
 
 LOG_PATH = Path(__file__).resolve().parent / "robot_stop.log"
-PCB_I2C_ADDR = 0x64
-PCB_SET_BRIGHTNESS = 0x03
 
 logging.basicConfig(filename=LOG_PATH, level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("robot_stop")
@@ -51,13 +49,14 @@ def stop_motors(addresses):
 
 def stop_pcb_leds():
     try:
+        import robot_config as cfg
         from smbus2 import SMBus
     except Exception as e:
-        log.error(f"Could not import smbus2: {e}")
+        log.error(f"Could not import smbus2 or robot_config: {e}")
         return
     try:
         bus = SMBus(1)
-        bus.write_i2c_block_data(PCB_I2C_ADDR, PCB_SET_BRIGHTNESS, [0, 0])
+        bus.write_i2c_block_data(cfg.COLOUR_PCB_ADDRESS, cfg.BRIGHTNESS_COMMAND, [0, 0])
         bus.close()
         log.info("PCB LEDs set to 0 brightness")
     except Exception as e:

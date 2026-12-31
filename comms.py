@@ -6,13 +6,19 @@ import time
 
 import robot_config as cfg
 
-BROADCAST = ("255.255.255.255", cfg.COMMS_PORT)
-MAX_MESSAGE_BYTES = 1024
-RECEIVE_TIMEOUT = 0.02
-MAX_RECEIVE_ERRORS = 50
+BROADCAST = ("255.255.255.255", cfg.COMMS_PORT)  # "everybody on this network"
+MAX_MESSAGE_BYTES = 1024    # longest message
+RECEIVE_TIMEOUT = 0.02      # s it waits for a message in every loop
+MAX_RECEIVE_ERRORS = 50     # errors in a row after which the thread stops (common.py starts it again)
 
 
 class TeammateLinkThread(threading.Thread):
+    """Sends self.my_state (a dictionary) to the other robot every send_interval seconds, and keeps the other robot's
+    newest message. Messages are JSON text sent to every device on the Wi-Fi. Only those from our team
+    (cfg.TEAM_ID) count.
+
+    common.Brain fills my_state. teammate() gives the other robot's message."""
+
     def __init__(self, robot_id, send_interval=0.05):
         super().__init__()
         self.robot_id = robot_id
@@ -33,6 +39,7 @@ class TeammateLinkThread(threading.Thread):
         self.my_state = {"bot active": 0}
 
     def run(self):
+        """Sends and receives until it is stopped."""
         last_send = 0
         recv_errors = 0
         while self.running:
@@ -47,7 +54,7 @@ class TeammateLinkThread(threading.Thread):
                     print(f"Comms send error: {e!r}")
                 last_send = now
 
-            try:
+            try:                                # wait up to RECEIVE_TIMEOUT for a message
                 data, _ = self.sock.recvfrom(MAX_MESSAGE_BYTES)
                 msg = json.loads(data.decode("utf-8"))
                 if (self.enabled and isinstance(msg, dict)
@@ -58,7 +65,7 @@ class TeammateLinkThread(threading.Thread):
                 recv_errors = 0
             except socket.timeout:
                 recv_errors = 0
-            except ValueError:
+            except ValueError:                  # not one of our messages
                 pass
             except OSError as e:
                 if not self.running:
@@ -70,6 +77,7 @@ class TeammateLinkThread(threading.Thread):
                 time.sleep(RECEIVE_TIMEOUT)
 
     def teammate(self, max_age=0.5):
+        """The newest message of the other robot, or None when it is older than max_age seconds."""
         if isinstance(self.teammate_state, dict) and time.monotonic() - self.teammate_last_seen < max_age:
             return self.teammate_state
         return None

@@ -368,52 +368,104 @@ def imu_loop(addr, bitbang, report):
             time.sleep(0.1)
             continue
         time.sleep(0.01)
- 
- 
- 
- 
-def merge_blobs(mask, min_size):
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    x_min = y_min = float('inf')
-    x_max = y_max = 0
-    for c in contours:
-        if cv2.contourArea(c) < min_size:
-            continue
-        x, y, w, h = cv2.boundingRect(c)
-        x_min = min(x_min, x)
-        y_min = min(y_min, y)
-        x_max = max(x_max, x + w)
-        y_max = max(y_max, y + h)
-    if x_min < x_max and y_min < y_max:
-        return [x_min, y_min, x_max - x_min, y_max - y_min]
-    return [0, 0, 0, 0]
- 
- 
+
+
+# ======== What happens to every picture (capture_loop at the end of this part)
+#
+# This program works on the pictures only to SHOW you what the settings do. The robot itself uses vision.py, with the
+# settings that you save here. For every picture:
+#
+#     camera picture                          "raw"
+#       -> bent straight, or seen from above  only for a camera without a mirror (Pipeline)
+#       -> turned the right way up            the front of the robot points up (rotate)
+#       -> one mask for each colour           255 = this pixel counts as orange, ... (compute_masks)
+#       -> turned with the compass            only when "align to field" is on (make_align)
+#       -> goals marked                       (analyse)
+#     Everything is put into S, and the web page shows it from there.
+
 def compute_masks(frame, hsv_cfg, seen):
+    """One mask for each colour: 255 where the pixel is in the colour's range of hue, saturation and value.
+    seen = mask of what the camera can see: everything else gets no colour. None = the whole picture counts."""
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     masks = {}
     for name in COLOURS:
-        lo, hi = hsv_cfg[name]
-        m = cv2.inRange(hsv, lo, hi)
+        lowest, highest = hsv_cfg[name]
+        mask = cv2.inRange(hsv, lowest, highest)
         if seen is not None:
-            m = cv2.bitwise_and(m, seen)
-        # far balls are only a few pixels, so orange_far is shown unopened like the robot keeps it
-        masks[name] = m if name == "orange_far" else cv2.morphologyEx(m, cv2.MORPH_OPEN, KERNEL)
+            mask = cv2.bitwise_and(mask, seen)
+        if name != "orange_far":        # a ball far away is only a few pixels: its specks stay, like on the robot
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, KERNEL)       # takes single wrong pixels away
+        masks[name] = mask
     return masks
- 
- 
+
+
+NO_BOX = [0, 0, 0, 0]
+
+
+def merge_blobs(mask, min_size):
+    """One box round all blobs of the mask that have at least min_size pixels: [left, top, width, height]. NO_BOX when
+    there are none."""
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    boxes = [cv2.boundingRect(contour) for contour in contours if cv2.contourArea(contour) >= min_size]
+    if not boxes:
+        return NO_BOX
+    left, top = min(x for x, _, _, _ in boxes), min(y for _, y, _, _ in boxes)
+    right, bottom = max(x + w for x, _, w, _ in boxes), max(y + h for _, y, _, h in boxes)
+    return [left, top, right - left, bottom - top]
+
+
+def analyse(frame, masks, centre, M, unseen):
+    """Marks the robot, its front and the goals in the picture. Gives (picture, place of the yellow goal, place of the
+    blue goal). The places are in pixels from the robot: [to the right, ahead]."""
+    cx, cy = centre
+    blue_box = merge_blobs(masks["blue"], MIN_BLOB_AREA)
+    yellow_box = merge_blobs(masks["yellow"], MIN_BLOB_AREA)
+
+    # a green cross on the robot, and an arrow to the front (M = how the picture was turned)
+    picture = shade_unseen(frame.copy(), unseen)
+    cv2.drawMarker(picture, (int(cx), int(cy)), (0, 255, 0), cv2.MARKER_CROSS, 8, 1)
+    front = M[:, :2] @ np.float64([0, -1])
+    cv2.arrowedLine(picture, (int(cx), int(cy)), (int(cx + 30 * front[0]), int(cy + 30 * front[1])),
+                    (0, 255, 0), 1, tipLength=0.3)
+
+    draw_box(picture, blue_box, "blue", (255, 0, 0))
+    draw_box(picture, yellow_box, "yellow", (255, 0, 255))
+
+    goalpos, own_goalpos = [0, 200], [0, -200]              # when a goal is not seen
+    if yellow_box != NO_BOX:
+        x, y, _, h = yellow_box
+        goalpos = [x - cx, cy - (y + h / 2)]                # the left end of the goal, half way up
+    if blue_box != NO_BOX:
+        x, y, w, h = blue_box
+        own_goalpos = [x + w - cx, cy - (y + h / 2)]        # the right end
+    return picture, goalpos, own_goalpos
+
+
+def draw_box(picture, box, name, colour):
+    if box == NO_BOX:
+        return
+    x, y, w, h = box
+    cv2.rectangle(picture, (x, y), (x + w, y + h), colour, 1)
+    cv2.putText(picture, name, (x, max(y - 4, 10)), cv2.FONT_HERSHEY_PLAIN, 0.8, colour, 1)
+
+
 def shade_unseen(img, unseen):
+    """Makes the part that the camera can't see dark red."""
     if unseen is not None:
         img[unseen > 0] = (img[unseen > 0] // 4) + np.uint8([0, 0, 70])
     return img
- 
- 
+
+
+# ---- turning the picture
+
 def rotate(img, name):
+    """The picture turned by the "camera turn" setting."""
     code = ROTATIONS[name]
     return img if code is None else cv2.rotate(img, code)
 
 
 def rotate_point(pt, size, code):
+    """Where a pixel is after the picture was turned. size = (width, height) before."""
     x, y = pt
     w, h = size
     if code == cv2.ROTATE_90_CLOCKWISE:
@@ -423,126 +475,103 @@ def rotate_point(pt, size, code):
     if code == cv2.ROTATE_90_COUNTERCLOCKWISE:
         return (y, w - 1 - x)
     return (x, y)
- 
- 
+
+
 def robot_base_point(shape, robot):
+    """The pixel where the robot's middle is, before turning: where you clicked, or the middle of the picture."""
     h, w = shape[:2]
     if robot is None:
         return (w / 2.0, h / 2.0)
     return (min(max(robot[0], 0), w - 1), min(max(robot[1], 0), h - 1))
- 
- 
+
+
 def make_align(shape, centre, angle, enabled):
+    """How to turn the picture round the robot by the compass angle (degrees), so that "up" is always the same way on the
+    field. Gives (M, size, centre): M = the numbers cv2.warpAffine needs, and the size and robot middle afterwards."""
     h, w = shape[:2]
     if not enabled:
         return np.float64([[1, 0, 0], [0, 1, 0]]), (w, h), centre
     cx, cy = centre
-    R = max(math.hypot(cx - x, cy - y) for x in (0, w) for y in (0, h))
-    side = min(int(math.ceil(2 * R)) + 2, ALIGN_MAX_SIDE)
+    furthest_corner = max(math.hypot(cx - x, cy - y) for x in (0, w) for y in (0, h))
+    side = min(int(math.ceil(2 * furthest_corner)) + 2, ALIGN_MAX_SIDE)     # big enough for every angle
     side += side % 2
     M = cv2.getRotationMatrix2D((cx, cy), angle, 1.0)
-    M[0, 2] += side / 2.0 - cx
+    M[0, 2] += side / 2.0 - cx          # and move the robot to the middle of the new picture
     M[1, 2] += side / 2.0 - cy
     return M, (side, side), (side / 2.0, side / 2.0)
- 
- 
-def analyse(frame, masks, centre, M, unseen):
-    cx, cy = centre
-    blue_box = merge_blobs(masks["blue"], MIN_BLOB_AREA)
-    yellow_box = merge_blobs(masks["yellow"], MIN_BLOB_AREA)
- 
-    annotated = shade_unseen(frame.copy(), unseen)
- 
-    cv2.drawMarker(annotated, (int(cx), int(cy)), (0, 255, 0), cv2.MARKER_CROSS, 8, 1)
-    v = M[:, :2] @ np.float64([0, -1])
-    cv2.arrowedLine(annotated, (int(cx), int(cy)), (int(cx + 30 * v[0]), int(cy + 30 * v[1])),
-                    (0, 255, 0), 1, tipLength=0.3)
- 
-    if blue_box != [0, 0, 0, 0]:
-        x, y, bw, bh = blue_box
-        cv2.rectangle(annotated, (x, y), (x + bw, y + bh), (255, 0, 0), 1)
-        cv2.putText(annotated, "blue", (x, max(y - 4, 10)), cv2.FONT_HERSHEY_PLAIN, 0.8, (255, 0, 0), 1)
-    if yellow_box != [0, 0, 0, 0]:
-        x, y, bw, bh = yellow_box
-        cv2.rectangle(annotated, (x, y), (x + bw, y + bh), (255, 0, 255), 1)
-        cv2.putText(annotated, "yellow", (x, max(y - 4, 10)), cv2.FONT_HERSHEY_PLAIN, 0.8, (255, 0, 255), 1)
- 
-    if yellow_box == [0, 0, 0, 0]:
-        goalpos = [0, 200]
-    else:
-        goalpos = [yellow_box[0] - cx, cy - (yellow_box[1] + yellow_box[3] / 2)]
-    if blue_box == [0, 0, 0, 0]:
-        own_goalpos = [0, -200]
-    else:
-        own_goalpos = [blue_box[0] + blue_box[2] - cx, cy - (blue_box[1] + blue_box[3] / 2)]
-    return annotated, goalpos, own_goalpos
- 
- 
+
+
+# ---- the "Masks" picture
+
 def tag(img, text):
     cv2.putText(img, text, (4, 14), cv2.FONT_HERSHEY_PLAIN, 1.0, (0, 0, 0), 3)
     cv2.putText(img, text, (4, 14), cv2.FONT_HERSHEY_PLAIN, 1.0, (255, 255, 255), 1)
     return img
- 
- 
+
+
 def build_montage(final, annotated, masks, show_bg, unseen):
+    """All pictures of the Masks tab in one: the marked picture, one for each colour, and one with the pixels that are too
+    bright for the camera ("clipped")."""
     h, w = annotated.shape[:2]
     scale = min(1.0, 320.0 / max(w, h))
     tw, th = max(1, int(w * scale)), max(1, int(h * scale))
- 
-    def fit(img, interp):
-        return img if scale == 1.0 else cv2.resize(img, (tw, th), interpolation=interp)
- 
-    def border(img):
-        cv2.rectangle(img, (0, 0), (img.shape[1] - 1, img.shape[0] - 1), (90, 90, 90), 1)
-        return img
- 
-    tiles = [border(tag(fit(annotated, cv2.INTER_AREA).copy(), "annotated"))]
-    total = float(w * h)
+    pixels = float(w * h)
+
+    def tile(img, text, interp):
+        small = img if scale == 1.0 else cv2.resize(img, (tw, th), interpolation=interp)
+        small = tag(small, text)
+        cv2.rectangle(small, (0, 0), (small.shape[1] - 1, small.shape[0] - 1), (90, 90, 90), 1)
+        return small
+
+    tiles = [tile(annotated.copy(), "annotated", cv2.INTER_AREA)]
     for name in COLOURS:
-        m = masks[name]
-        tile = ((final // 4) if show_bg else np.zeros_like(final)).copy()
-        tile[m > 0] = MASK_BGR[name]
-        shade_unseen(tile, unseen)
-        pct = 100.0 * cv2.countNonZero(m) / total
-        tiles.append(border(tag(fit(tile, cv2.INTER_NEAREST), f"{name} {pct:.1f}%")))
+        mask = masks[name]
+        img = final // 4 if show_bg else np.zeros_like(final)
+        img[mask > 0] = MASK_BGR[name]
+        shade_unseen(img, unseen)
+        tiles.append(tile(img, f"{name} {100.0 * cv2.countNonZero(mask) / pixels:.1f}%", cv2.INTER_NEAREST))
     clipped = final.max(axis=2) >= 250
-    tile = (final // 4).copy()
-    tile[clipped] = (255, 0, 255)
-    shade_unseen(tile, unseen)
-    tiles.append(border(tag(fit(tile, cv2.INTER_NEAREST), f"clipped {100.0 * np.count_nonzero(clipped) / total:.1f}%")))
-    half = (len(tiles) + 1) // 2
+    img = final // 4
+    img[clipped] = (255, 0, 255)
+    shade_unseen(img, unseen)
+    tiles.append(tile(img, f"clipped {100.0 * np.count_nonzero(clipped) / pixels:.1f}%", cv2.INTER_NEAREST))
+
+    half = (len(tiles) + 1) // 2                                        # two rows
     tiles += [np.zeros_like(tiles[0])] * (2 * half - len(tiles))
     return np.vstack([np.hstack(tiles[:half]), np.hstack(tiles[half:])])
- 
- 
- 
+
+
+# ---- only for a camera without a mirror: bending the picture straight
+
 def build_topdown_maps(Hn, out_size, K, D):
+    """For every pixel of the view from above: which camera pixel goes there (the form that cv2.remap needs).
+    Hn = from a pixel of the view to a line of sight, K and D = the lens."""
     w, h = out_size
     u, v = np.meshgrid(np.arange(w, dtype=np.float64), np.arange(h, dtype=np.float64))
-    pts = np.stack([u.ravel(), v.ravel(), np.ones(w * h)], axis=0)
-    q = Hn @ pts
-    z = q[2]
-    ok = z > 1e-9
-    z_safe = np.where(ok, z, 1.0)
-    norm = np.stack([q[0] / z_safe, q[1] / z_safe], axis=1).reshape(-1, 1, 2)
-    px = cv2.fisheye.distortPoints(norm, K, D).reshape(-1, 2)
-    mx = px[:, 0].reshape(h, w).astype(np.float32)
-    my = px[:, 1].reshape(h, w).astype(np.float32)
-    bad = (~ok).reshape(h, w) | ~np.isfinite(mx) | ~np.isfinite(my)
-    mx[bad] = -1
-    my[bad] = -1
-    return cv2.convertMaps(mx, my, cv2.CV_16SC2)
- 
- 
+    sight = Hn @ np.stack([u.ravel(), v.ravel(), np.ones(w * h)], axis=0)
+    in_front = sight[2] > 1e-9
+    z = np.where(in_front, sight[2], 1.0)
+    rays = np.stack([sight[0] / z, sight[1] / z], axis=1).reshape(-1, 1, 2)
+    camera_pixels = cv2.fisheye.distortPoints(rays, K, D).reshape(-1, 2)
+    map_x = camera_pixels[:, 0].reshape(h, w).astype(np.float32)
+    map_y = camera_pixels[:, 1].reshape(h, w).astype(np.float32)
+    bad = (~in_front).reshape(h, w) | ~np.isfinite(map_x) | ~np.isfinite(map_y)
+    map_x[bad] = -1
+    map_y[bad] = -1
+    return cv2.convertMaps(map_x, map_y, cv2.CV_16SC2)
+
+
 class Pipeline:
- 
+    """Holds the lens calibration and the view from above, and bends pictures with them. Our robot with the mirror doesn't
+    use it: then undistort() and to_topdown() give None."""
+
     def __init__(self):
         self.K = self.D = None
         self.und = None
         self.topdown = None
         self.Hn = None
         self.load()
- 
+
     def load(self):
         if os.path.exists(CALIB_FILE):
             d = np.load(CALIB_FILE)
@@ -559,11 +588,11 @@ class Pipeline:
                 print(f"[warn] {TOPDOWN_FILE} needs fisheye_calib.npz - ignoring it.")
             else:
                 self.set_topdown(d["Hn"], tuple(int(v) for v in d["out_size"]), float(d["px_per_cm"]), save=False)
- 
+
     def set_calibration(self, K, D):
         self.K, self.D = K, D
         self.rebuild_undistort()
- 
+
     def rebuild_undistort(self):
         if self.K is None:
             return
@@ -573,34 +602,37 @@ class Pipeline:
         m1, m2 = cv2.fisheye.initUndistortRectifyMap(
             self.K, self.D, np.eye(3), new_K, CAPTURE_SIZE, cv2.CV_16SC2)
         self.und = (m1, m2, new_K)
- 
+
     def set_topdown(self, Hn, out_size, px_per_cm, save=True):
         m1, m2 = build_topdown_maps(Hn, out_size, self.K, self.D)
         self.topdown = (m1, m2, out_size, px_per_cm)
         self.Hn = Hn
         if save:
             np.savez(TOPDOWN_FILE, Hn=Hn, out_size=np.array(out_size), px_per_cm=px_per_cm)
- 
+
     def clear_topdown(self):
         self.topdown = None
         self.Hn = None
         if os.path.exists(TOPDOWN_FILE):
             os.remove(TOPDOWN_FILE)
- 
+
     def undistort(self, raw):
         u = self.und
         if u is None:
             return None
         return cv2.remap(raw, u[0], u[1], cv2.INTER_LINEAR)
- 
+
     def to_topdown(self, raw):
         td = self.topdown
         if td is None:
             return None
         return cv2.remap(raw, td[0], td[1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
- 
- 
+
+
 class Shared:
+    """The newest pictures and results. The capture loop writes them, and the web page reads them. lock = only one of the two
+    at a time."""
+
     def __init__(self):
         self.lock = threading.Lock()
         self.fid = 0
@@ -617,17 +649,19 @@ class Shared:
         self.board = None
         self.rms = None
         self.snapshot = None
- 
- 
+
+
 P = Pipeline()
 S = Shared()
 CAM = None
- 
- 
+
+
 _SEEN_CACHE = {"key": None, "mask": None}
- 
- 
+
+
 def seen_in_robot_frame(kind, rot):
+    """The mask of what the camera can see (mirror circle and painted mask), bent and turned like the picture. Kept until
+    one of those settings changes."""
     ver, seen = CFG.seen_raw()
     maps = {"topdown": P.topdown, "undistort": P.und}.get(kind)
     key = (ver, kind, id(maps), rot)
@@ -640,75 +674,92 @@ def seen_in_robot_frame(kind, rot):
             out = rotate(seen, rot)
         _SEEN_CACHE.update(key=key, mask=out)
     return _SEEN_CACHE["mask"]
- 
- 
+
+
+# ---- the loop
+
 def capture_loop(cam):
-    n, t0 = 0, time.time()
+    """Takes pictures all the time and works on each one."""
+    pictures, since = 0, time.time()
     while True:
         req = cam.capture_request()
         try:
             raw = req.make_array("main")
-            md = req.get_metadata()
+            metadata = req.get_metadata()
         finally:
             req.release()
- 
-        und = P.undistort(raw)
-        td = P.to_topdown(raw)
-        with CFG.lock:
-            radial = CFG.radial if CFG.radial.get("table_px") else None
-        if radial is not None:
-            base, kind = raw, "radial"
-        elif td is not None:
-            base, kind = td, "topdown"
-        elif und is not None:
-            base, kind = und, "undistort"
-        else:
-            base, kind = raw, "raw"
-        rot = CFG.rotation
-        robot_frame = rotate(base, rot)
- 
-        rh, rw = robot_frame.shape[:2]
-        rcfg = CFG.robot
-        if rcfg is None:
-            centre = (rw / 2.0, rh / 2.0)
-        else:
-            bx, by = robot_base_point(base.shape, rcfg)
-            centre = rotate_point((bx, by), (base.shape[1], base.shape[0]), ROTATIONS[rot])
- 
-        seen = seen_in_robot_frame(kind, rot)
-        masks_r = compute_masks(robot_frame, CFG.arrays, seen)
- 
-        ycfg = CFG.yaw
-        yaw_raw, yaw_src = HEADING.read(ycfg["manual"])
-        yaw_eff = effective_yaw(yaw_raw, ycfg)
-        M, size, centre_a = make_align(robot_frame.shape, centre, yaw_eff, ycfg["enabled"])
-        if ycfg["enabled"]:
-            final = cv2.warpAffine(robot_frame, M, size, flags=cv2.INTER_LINEAR)
-            masks = {k: cv2.warpAffine(v, M, size, flags=cv2.INTER_NEAREST) for k, v in masks_r.items()}
-            unseen = None if seen is None else cv2.warpAffine(cv2.bitwise_not(seen), M, size, flags=cv2.INTER_NEAREST)
-        else:
-            final, masks = robot_frame, masks_r
-            unseen = None if seen is None else cv2.bitwise_not(seen)
-        annotated, goalpos, own_goalpos = analyse(final, masks, centre_a, M, unseen)
- 
-        gains = md.get("ColourGains") or (None, None)
-        meta = {"exposure_us": md.get("ExposureTime"), "analogue_gain": md.get("AnalogueGain"),
-                "red_gain": gains[0], "blue_gain": gains[1], "lens_position": md.get("LensPosition")}
- 
-        n += 1
+        process_picture(raw, metadata)
+
+        pictures += 1
         now = time.time()
-        with S.lock:
-            S.raw, S.undist, S.topdown = raw, und, td
-            S.final, S.detect_img, S.masks, S.unseen = final, annotated, masks, unseen
-            S.goalpos, S.own_goalpos, S.meta = goalpos, own_goalpos, meta
-            S.yaw_info = {"raw": yaw_raw, "source": yaw_src, "effective": yaw_eff, "enabled": ycfg["enabled"]}
-            S.canvas = [size[0], size[1]]
-            S.fid += 1
-            if now - t0 >= 1.0:
-                S.fps = n / (now - t0)
-                n, t0 = 0, now
- 
- 
+        if now - since >= 1.0:
+            with S.lock:
+                S.fps = pictures / (now - since)
+            pictures, since = 0, now
+
+
+def process_picture(raw, metadata):
+    """Everything that happens to one picture (see the overview at the top of this part)."""
+    # 1. bent straight, or seen from above. With the mirror: the picture as it is
+    undistorted, topdown = P.undistort(raw), P.to_topdown(raw)
+    base, kind = choose_base(raw, undistorted, topdown)
+
+    # 2. turned the right way up. The robot's middle turns with it
+    rot = CFG.rotation
+    robot_frame = rotate(base, rot)
+    h, w = robot_frame.shape[:2]
+    if CFG.robot is None:
+        centre = (w / 2.0, h / 2.0)
+    else:
+        clicked = robot_base_point(base.shape, CFG.robot)
+        centre = rotate_point(clicked, (base.shape[1], base.shape[0]), ROTATIONS[rot])
+
+    # 3. the colours
+    seen = seen_in_robot_frame(kind, rot)
+    masks = compute_masks(robot_frame, CFG.arrays, seen)
+    unseen = None if seen is None else cv2.bitwise_not(seen)
+
+    # 4. turned with the compass
+    yaw = CFG.yaw
+    yaw_raw, yaw_source = HEADING.read(yaw["manual"])
+    yaw_effective = effective_yaw(yaw_raw, yaw)
+    M, size, centre = make_align(robot_frame.shape, centre, yaw_effective, yaw["enabled"])
+    final = robot_frame
+    if yaw["enabled"]:
+        final = cv2.warpAffine(robot_frame, M, size, flags=cv2.INTER_LINEAR)
+        masks = {name: cv2.warpAffine(mask, M, size, flags=cv2.INTER_NEAREST) for name, mask in masks.items()}
+        if unseen is not None:
+            unseen = cv2.warpAffine(unseen, M, size, flags=cv2.INTER_NEAREST)
+
+    # 5. the goals
+    annotated, goalpos, own_goalpos = analyse(final, masks, centre, M, unseen)
+
+    # 6. for the web page
+    gains = metadata.get("ColourGains") or (None, None)
+    with S.lock:
+        S.raw, S.undist, S.topdown = raw, undistorted, topdown
+        S.final, S.detect_img, S.masks, S.unseen = final, annotated, masks, unseen
+        S.goalpos, S.own_goalpos = goalpos, own_goalpos
+        S.meta = {"exposure_us": metadata.get("ExposureTime"), "analogue_gain": metadata.get("AnalogueGain"),
+                  "red_gain": gains[0], "blue_gain": gains[1], "lens_position": metadata.get("LensPosition")}
+        S.yaw_info = {"raw": yaw_raw, "source": yaw_source, "effective": yaw_effective, "enabled": yaw["enabled"]}
+        S.canvas = [size[0], size[1]]
+        S.fid += 1
+
+
+def choose_base(raw, undistorted, topdown):
+    """Which picture the colours are searched in: (picture, name of its kind)."""
+    with CFG.lock:
+        has_mirror_table = bool(CFG.radial.get("table_px"))
+    if has_mirror_table:
+        return raw, "radial"
+    if topdown is not None:
+        return topdown, "topdown"
+    if undistorted is not None:
+        return undistorted, "undistort"
+    return raw, "raw"
+
+
 def make_camera():
     cam = picamera2.Picamera2()
     config = cam.create_preview_configuration(main={"size": CAPTURE_SIZE, "format": "RGB888"})

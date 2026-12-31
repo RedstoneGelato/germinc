@@ -1,60 +1,54 @@
-"""
-localisation.py - where is the robot on the field?
-
-The IMU gives the heading, so only x, y (field frame, cm) are estimated. Three layers:
-
-1. position_from_goals(): rough position straight from the two goals (no history needed).
-   Used to seed / rescue the particle filter.
-2. Line matching: white line points from the camera, rotated into field axes, are compared with the field
-   model's distance map (field.py). A pose is good when the seen points land on the drawn lines.
-3. Particle filter: a few hundred guesses of (x, y), moved each frame, re-weighted by how well the lines and goals
-   match, resampled. Handles "I can only see one straight line so I could be anywhere along it".
-
-Later: correct_walls() takes the 8 ultrasonic distances to the wall. It is written and ready, nothing calls it yet.
-
-Field frame: origin = centre, +y = goal we attack. "relative" = robot -> thing vector with field axes.
-"""
 import math
 import threading
+import time
 
 import numpy as np
 
 import field
-from utils import rotate, rotate_points
+from utils import other_goal, rotate, rotate_points
 
 # ---- TUNE
 N_PARTICLES = 300
-PREDICT_NOISE = 1.5            # cm per update, plus...
-PREDICT_NOISE_SPEED = 90.0     # ...cm/s * dt  (how far the robot might move between frames that we don't model)
-LINE_SIGMA = 4.0               # cm: how far off a matched line point typically is
-LINE_CLIP = 12.0               # cm: points further than this from any line count as this (robust to junk)
-LINE_WEIGHT = 10.0             # how many "independent" measurements the line points are worth together
-LINE_MIN_POINTS = 8            # fewer white points than this = don't use lines this frame
-LINE_MAX_POINTS = 120          # subsample to this for speed
-GOAL_SIGMA = 6.0               # cm, plus...
-GOAL_SIGMA_PER_CM = 0.12       # ...this much per cm of distance (far goals are less accurate in top-down)
-GOAL_X_DEADBAND = 3.0          # position_from_goals: goal near point within this of straight ahead = "in front of it"
-WALL_SIGMA = 5.0               # ultrasonic
-WALL_OUTLIER = 0.2             # chance an ultrasonic reading is junk (hit a robot, etc.)
+PREDICT_NOISE = 1.5
+PREDICT_NOISE_SPEED = 90.0
+LINE_SIGMA = 4.0
+LINE_CLIP = 12.0
+LINE_WEIGHT = 30.0
+LINE_MIN_POINTS = 8
+LINE_MAX_POINTS = 120
+GOAL_SIGMA = 6.0
+GOAL_SIGMA_PER_CM = 0.12
+GOAL_OUTLIER = 0.05
+GOAL_X_DEADBAND = 3.0
+WALL_SIGMA = 5.0
+WALL_OUTLIER = 0.2
 WALL_MAX_RANGE = 250.0
-RANDOM_FRACTION = 0.02         # particles re-spawned uniformly at each resample (recovers from being wrong)
-SEED_FRACTION = 0.2            # particles re-spawned around position_from_goals() when lost
-CONFIDENT_STD = 15.0           # cm spread below which the estimate is trusted
+RANDOM_FRACTION = 0.02
+SEED_FRACTION = 0.2
+CONFIDENT_STD = 15.0
 LOST_STD = 40.0
-VEL_SMOOTH = 0.3               # velocity estimate smoothing (0..1, higher = faster response)
-VEL_MAX = 250.0                # cm/s
+KIDNAP_DIST = 50.0
+KIDNAP_FRAMES = 15
+KIDNAP_SPREAD = 25.0
+VEL_SMOOTH = 0.3
+VEL_MAX = 250.0
+HEADING_FIX = True
+HEADING_MIN_POINTS = 30
+HEADING_TRY = math.radians(1.5)
+HEADING_SHIFT = 3.0
+HEADING_GAIN = 0.15
+HEADING_MAX = math.radians(25.0)
+HEADING_FIT = 1.5
+HEADING_SETTLE = 15
 
 
 def position_from_goals(attack_near, own_near):
-    """Rough (x, y, x_known) from the goal near points (relative, cm), or None if no goal is seen.
-    The near point of a goal is the end of the goal mouth closest to the robot, so it gives y exactly but
-    x only when the robot is beside the goal (|x| > GOAL_W / 2); in front of the goal x is just 'somewhere in +-30'."""
     ys, xs = [], []
     for near, gy in ((attack_near, field.ATTACK_GOAL_Y), (own_near, field.OWN_GOAL_Y)):
         if near is None:
             continue
         ys.append(gy - near[1])
-        if near[0] > GOAL_X_DEADBAND:        # goal end is to our right -> we're left of the goal
+        if near[0] > GOAL_X_DEADBAND:
             xs.append(-field.GOAL_W / 2 - near[0])
         elif near[0] < -GOAL_X_DEADBAND:
             xs.append(field.GOAL_W / 2 - near[0])
@@ -71,20 +65,22 @@ class Localiser:
         self.xmax = field.WALL_W / 2 - 5.0
         self.ymax = field.WALL_L / 2 - 5.0
         self.vel = np.zeros(2)
+        self.dh = 0.0
+        self._settled = 0
+        self._kidnap = 0
         self._last_est = None
         self._last_t = None
         self.reset_uniform()
 
-    # ---- particles
     def _uniform(self, k):
         return np.column_stack([self.rng.uniform(-self.xmax, self.xmax, k), self.rng.uniform(-self.ymax, self.ymax, k)])
 
     def reset_uniform(self):
-        """Forget everything (robot was picked up / just started)."""
         self.p = self._uniform(self.n)
         self.logw = np.zeros(self.n)
         self.vel[:] = 0
         self._last_est = None
+        self._settled = 0
 
     def reset_to(self, x, y, spread=10.0):
         self.p = np.column_stack([self.rng.normal(x, spread, self.n), self.rng.normal(y, spread, self.n)])
@@ -95,14 +91,12 @@ class Localiser:
         np.clip(self.p[:, 0], -self.xmax, self.xmax, out=self.p[:, 0])
         np.clip(self.p[:, 1], -self.ymax, self.ymax, out=self.p[:, 1])
 
-    # ---- motion
     def predict(self, dt):
         dt = min(max(dt, 0.0), 0.2)
         sigma = PREDICT_NOISE + PREDICT_NOISE_SPEED * dt
         self.p += self.vel * dt + self.rng.normal(0.0, sigma, self.p.shape)
         self._clamp()
 
-    # ---- measurements (all "relative" = field axes, robot at the origin)
     def correct_lines(self, pts_rel):
         if len(pts_rel) < LINE_MIN_POINTS:
             return False
@@ -116,15 +110,13 @@ class Localiser:
         return True
 
     def correct_goal(self, near_rel, goal_y):
-        gx, gy = field.goal_near_point(self.p[:, 0], self.p[:, 1], goal_y)
+        gx, gy = field.goal_seen_point(self.p[:, 0], self.p[:, 1], goal_y)
         ex, ey = gx - self.p[:, 0], gy - self.p[:, 1]
         sigma = GOAL_SIGMA + GOAL_SIGMA_PER_CM * math.hypot(*near_rel)
         err2 = (ex - near_rel[0]) ** 2 + (ey - near_rel[1]) ** 2
-        self.logw += -err2 / (2 * sigma ** 2)
+        self.logw += np.log(np.exp(-err2 / (2 * sigma ** 2)) + GOAL_OUTLIER)
 
     def correct_walls(self, ranges, angles_rel, sensor_radius=0.0):
-        """Ultrasonic ring (for later). ranges = cm from each sensor (None = no reading),
-        angles_rel = each sensor's pointing direction in FIELD axes (robot-frame angle + compass, 0 = +x, CCW)."""
         for r, a in zip(ranges, angles_rel):
             if r is None or r <= 0 or r > WALL_MAX_RANGE:
                 continue
@@ -133,7 +125,6 @@ class Localiser:
             gauss = np.exp(-err * err / (2 * WALL_SIGMA ** 2)) / (WALL_SIGMA * math.sqrt(2 * math.pi))
             self.logw += np.log((1 - WALL_OUTLIER) * gauss + WALL_OUTLIER / WALL_MAX_RANGE)
 
-    # ---- resampling / estimate
     def _weights(self):
         w = np.exp(self.logw - self.logw.max())
         return w / w.sum()
@@ -142,7 +133,6 @@ class Localiser:
         w = self._weights()
         if 1.0 / np.sum(w * w) >= self.n / 2:
             return
-        # systematic resampling
         positions = (self.rng.random() + np.arange(self.n)) / self.n
         idx = np.minimum(np.searchsorted(np.cumsum(w), positions), self.n - 1)
         self.p = self.p[idx]
@@ -159,18 +149,48 @@ class Localiser:
             self._clamp()
 
     def estimate(self):
-        """(x, y, std) - weighted mean and spread in cm."""
         w = self._weights()
         m = w @ self.p
         var = w @ np.sum((self.p - m) ** 2, axis=1)
         return float(m[0]), float(m[1]), float(math.sqrt(var))
 
-    # ---- one full step
+    _TURNS = np.arange(-2, 3)
+    _SHIFTS = np.array([(dx, dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1)], float)
+
+    def refine_heading(self, pts_rel, x, y):
+        if len(pts_rel) < HEADING_MIN_POINTS:
+            return
+        if len(pts_rel) > LINE_MAX_POINTS:
+            pts_rel = pts_rel[self.rng.choice(len(pts_rel), LINE_MAX_POINTS, replace=False)]
+        costs = []
+        for k in self._TURNS:
+            c, s = math.cos(k * HEADING_TRY), math.sin(k * HEADING_TRY)
+            px = pts_rel[:, 0] * c - pts_rel[:, 1] * s
+            py = pts_rel[:, 0] * s + pts_rel[:, 1] * c
+            sx = x + HEADING_SHIFT * self._SHIFTS[:, 0:1] + px[None, :]
+            sy = y + HEADING_SHIFT * self._SHIFTS[:, 1:2] + py[None, :]
+            d = self.map.lookup(sx, sy, clip=LINE_CLIP)
+            costs.append(float(np.min(np.mean(d * d, axis=1))))
+        costs = np.array(costs)
+        if costs[len(costs) // 2] > (HEADING_FIT * LINE_SIGMA) ** 2:
+            return
+        a, b, _ = np.polyfit(self._TURNS, costs, 2)
+        if a > 1e-9:
+            best = float(np.clip(-b / (2 * a), self._TURNS[0], self._TURNS[-1]))
+        else:
+            best = float(self._TURNS[int(np.argmin(costs))])
+        self.dh = float(np.clip(self.dh + HEADING_GAIN * best * HEADING_TRY, -HEADING_MAX, HEADING_MAX))
+
     def update(self, t, line_pts_rel, attack_near_rel=None, own_near_rel=None, walls=None):
-        """t = capture time. walls = (ranges, angles_rel) from the ultrasonic ring, or None."""
         dt = 0.0 if self._last_t is None else t - self._last_t
         self._last_t = t
         self.predict(dt)
+        if self.dh:
+            line_pts_rel = rotate_points(line_pts_rel, self.dh)
+            attack_near_rel = None if attack_near_rel is None else rotate(attack_near_rel, self.dh)
+            own_near_rel = None if own_near_rel is None else rotate(own_near_rel, self.dh)
+            if walls is not None:
+                walls = (walls[0], [a + self.dh for a in walls[1]])
 
         self.correct_lines(line_pts_rel)
         if attack_near_rel is not None:
@@ -181,8 +201,22 @@ class Localiser:
             self.correct_walls(*walls)
 
         x, y, std = self.estimate()
-        seed = position_from_goals(attack_near_rel, own_near_rel) if std > LOST_STD else None
+        from_goals = position_from_goals(attack_near_rel, own_near_rel)
+        if std < CONFIDENT_STD and from_goals is not None and abs(from_goals[1] - y) > KIDNAP_DIST:
+            self._kidnap += 1
+        else:
+            self._kidnap = 0
+        if self._kidnap >= KIDNAP_FRAMES:
+            self._kidnap = 0
+            self.reset_to(from_goals[0], from_goals[1], KIDNAP_SPREAD)
+            self._settled = 0
+            self._last_est = None
+            x, y, std = self.estimate()
+        seed = from_goals if std > LOST_STD else None
         self.resample_if_needed(seed)
+        self._settled = self._settled + 1 if std < CONFIDENT_STD else 0
+        if HEADING_FIX and self._settled > HEADING_SETTLE:
+            self.refine_heading(line_pts_rel, x, y)
 
         if std < CONFIDENT_STD and self._last_est is not None and dt > 0:
             v = (np.array([x, y]) - self._last_est) / dt
@@ -197,10 +231,10 @@ class Localiser:
 
 
 class Pose:
-    __slots__ = ("x", "y", "std", "t")
+    __slots__ = ("x", "y", "std", "t", "dh")
 
-    def __init__(self, x=0.0, y=0.0, std=1e3, t=0.0):
-        self.x, self.y, self.std, self.t = x, y, std, t
+    def __init__(self, x=0.0, y=0.0, std=1e3, t=0.0, dh=0.0):
+        self.x, self.y, self.std, self.t, self.dh = x, y, std, t, dh
 
     @property
     def confident(self):
@@ -208,8 +242,6 @@ class Pose:
 
 
 class LocalisationThread(threading.Thread):
-    """Runs the localiser on every new vision frame.
-    attack_colour() must return "yellow" or "blue" (the goal we shoot at)."""
 
     def __init__(self, vision, attack_colour):
         super().__init__()
@@ -220,27 +252,34 @@ class LocalisationThread(threading.Thread):
         self.loc = Localiser()
         self.lock = threading.Lock()
         self.pose = Pose()
-        self.walls = None            # set to (ranges, angles_rel) once the ultrasonic ring exists
+        self.walls = None
         self._reset = False
 
     def relocalise(self):
-        """Call when the robot is picked up / put down somewhere new."""
         self._reset = True
 
     def run(self):
         last_id = -1
+        errors = 0
         while self.running:
-            last_id, det = self.vision.wait_new(last_id, timeout=0.5)
-            if det is not None:
-                self.process(det)
+            try:
+                last_id, det = self.vision.wait_new(last_id, timeout=0.5)
+                if det is not None:
+                    self.process(det)
+                errors = 0
+            except Exception as e:
+                errors += 1
+                if errors == 1:
+                    print(f"[localisation] frame failed: {e!r}")
+                time.sleep(0.01)
 
     def process(self, det):
-        """One camera frame. The thread above and simulator.py both use exactly this."""
         if self._reset:
             self._reset = False
             self.loc.reset_uniform()
+            self.loc.dh = 0.0
         att = self.attack_colour()
-        own = "blue" if att == "yellow" else "yellow"
+        own = other_goal(att)
         c = det.compass
         g_att, g_own = det.goals[att], det.goals[own]
         x, y, std = self.loc.update(
@@ -249,7 +288,7 @@ class LocalisationThread(threading.Thread):
             None if g_own is None else rotate(g_own.near, c),
             self.walls)
         with self.lock:
-            self.pose = Pose(x, y, std, det.t)
+            self.pose = Pose(x, y, std, det.t, self.loc.dh)
 
     def get(self):
         with self.lock:

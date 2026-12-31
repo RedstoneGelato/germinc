@@ -30,7 +30,8 @@ Per robot:
 - Raspberry Pi Camera Module 3 Wide
 - Custom hyperbolic mirror
 - Adafruit BNO085 IMU
-- Custom PCB:
+- 2 custom PCBs, each its own I2C device: the colour PCB (line sensors and LEDs) and the IR PCB (infrared sensors and solenoid).
+  The colour PCB has:
   - 1x STM32H503RBT6 Microcontroller
   - 32x KT-0603W LEDs
   - 32x ALS-PT19-315C/L177/TR8 LDRs
@@ -57,16 +58,25 @@ Note: It is recommended to startup in standby to calibrate the robot's bottom LE
 To start the international version at boot instead: `bash deploy/install_service.sh attack int` (or `defense int`).
 
 # WHAT EACH FILE DOES
+A line by line explanation of every file is in the code guide (`code-guide/README.md`).
+
 How the robot program fits together, 100 times a second:
 
 ```
-camera  ->  vision.py                    \
-line sensors, IR ring, compass  ->  hardware.py  ->  world.py (World: me, ball, goals, robots, lines)
-teammate's messages  ->  comms.py         /
-                                                        |
-                 strategy.py (what to do)  <------------+
-                       |
-                 motion.py (wheel speeds, slows near the line)  ->  hardware.py (motors, kicker)
+camera                          ->  vision.py    \
+line sensors, IR ring, compass  ->  hardware.py   >  world.py   where am I? where is the ball?
+messages of the other robot     ->  comms.py     /       |
+                                                         v
+                                                strategy.py   what to do
+                                                         |
+                                                         v
+                                                  common.py   push back when somebody pushes us
+                                                         |
+                                                         v
+                                                  motion.py   wheel speeds, slower near the line
+                                                         |
+                                                         v
+                                                hardware.py   motors, kicker
 ```
 
 `common.py` is the loop that runs these steps in order.
@@ -86,22 +96,23 @@ teammate's messages  ->  comms.py         /
 | --- | --- |
 | `robot_config.py` | Every hardware and speed setting, and at the end the two robots' own motors, dribbler and kicker. |
 | `field.py`, `field_int.py` | Sizes and lines of the RCJA field and of the international field. |
-| `TUNING.md` | List of the settings worth changing, with what each one does. |
+| `TUNING.md` | The settings that are worth changing, with what each one does. |
 
 **The robot program** (used by both robots)
 
 | File | What it does | Gets its input from |
 | --- | --- | --- |
-| `common.py` | The main loop: reads sensors, asks the strategy, drives the motors. Restarts parts that crash. | everything below |
+| `common.py` | The main loop: reads sensors, asks the strategy, drives the motors, and pushes back when another robot pushes us. Restarts parts that crash. | everything below |
 | `hardware.py` | Talks to the electronics: compass, sensor board (line sensors, IR ring, LEDs), motors, kicker. | the Pi's pins |
 | `vision.py` | Camera picture to ball, goals, white lines and other robots, in cm from the robot. | camera, `robot_vision_config.json` |
 | `world.py` | Everything the robot knows about the game (`World`): where it is on the field, the ball, goals, other robots, whether it is on a white line and which way is back in. | `vision.py`, `hardware.py`, `comms.py`, `field.py` |
 | `comms.py` | Messages between the two robots over Wi-Fi. | the other robot |
-| `strategy.py` | What to do on the RCJA field: where to go, where to face, dribble, kick. | `world.py` |
-| `strategy_int.py` | The same for the international field. | `world.py` |
+| `strategy.py` | What to do on the RCJA field. Three parts: look, pick a state, choose direction and speed. | `world.py`, message of the other robot |
+| `strategy_int.py` | The same for the international field. It shares nothing with `strategy.py`. | `world.py`, message of the other robot |
 | `strategy_fallback.py` | Simple play for when the robot does not know where it is. | `world.py` |
+| `strategy_nodribbler.py` | A striker that only pushes the ball, for a robot without a dribbler (`NO_DRIBBLER_STRATEGY`). | `world.py` |
 | `motion.py` | Turns "go there, face that way" into four wheel speeds. | the strategy |
-| `utils.py` | Small maths helpers (angles, filters). | - |
+| `utils.py` | Small maths helpers (angles, points, arrows). | - |
 
 **Tools to run on the Pi** (stop the robot program first: `sudo systemctl stop germinc`)
 
@@ -109,8 +120,9 @@ teammate's messages  ->  comms.py         /
 | --- | --- |
 | `test_camera.py` | Camera calibration web page. Makes `robot_vision_config.json`. |
 | `test_localisation.py` | Web page: what the robot sees and where it thinks it is. |
-| `test_drive.py` | Web page: drive the robot by hand, try speeds, dribbler and kicker, see the camera. |
-| `test_parts.py` | Tests one part alone: `imu`, `pcb`, `solenoid` or `motor` (motor calibration). |
+| `test_drive.py` | Web page with two tabs. Human control: drive by hand, try speeds, dribbler and kicker. Strategy: see what the robot sees and wants, and change the strategy's settings while it runs. |
+| `test_parts.py` | Tests one part alone: `imu`, `colour` (line sensors), `ir`, `solenoid`, `motor` (motor calibration) or `odometry` (wheel encoders). |
+| `measure_physics.py` | Measures speeds, ball and kick of the real robot, for the simulator. `fake_robot.py` tries it out without a robot. |
 
 **Tools to run on a PC** (no robot needed)
 
@@ -118,6 +130,9 @@ teammate's messages  ->  comms.py         /
 | --- | --- |
 | `simulator.py` | The game in a window, with the real robot code. |
 | `sim_int.py` | The simulator on the international field with its rules. |
-| `arena.py` | Many simulator games at once, prints the scores. For comparing strategy changes. |
-| `faults.py` | Breaks sensors on purpose in the simulator. |
-| `past_versions/` | Old copies of the robot code and other teams' strategies, used as opponents in the simulator. |
+| `arena.py` | Many simulator games at once, prints the scores. |
+| `evaluate.py` | Is a change better? Plays the same games with and without it. |
+| `goalie_test.py`, `goalie_test_int.py` | One goalie against two robots: how many goals does it let in? |
+| `shot_test.py`, `still_ball_test.py` | Shots at the goalie, and a ball that lies still in front of it. |
+| `check_strategy.py`, `check_capture_zone.py`, `check_push_back.py`, `check_shove.py`, `check_pcbs.py` | Quick checks after a change: they print if it is still right. |
+| `past_versions/` | Older versions of our code and strategies like other teams', used as opponents in the simulator. |

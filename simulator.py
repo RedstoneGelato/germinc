@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The game on a PC: field, ball and four robots running the real robot code, in a window.
     python simulator.py                 our robots against simple opponents
-    python simulator.py --opp v90       against an older version from past_versions/
+    python simulator.py --opp v5       against an older version from past_versions/
     python simulator.py --help          every option"""
 import argparse
 import math
@@ -31,7 +31,14 @@ import common as _common, main_defence as _main, main_attack as _main_attack  # 
 import motion as _motion, world as _world  # noqa: E402,E401
 
 CODE_MODULES = ["field", "robot_config", "utils", "robot_vision", "detection", "vision", "world", "localisation",
-                "perception", "lines", "motion", "comms", "common", "strategy_fallback", "strategy", "main", "main_attack"]
+                "perception", "lines", "motion", "comms", "common", "strategy_fallback", "strategy_helpers",
+                "strategy", "main", "main_attack"]      # with the names that only the past versions have
+
+
+def state_name(robot):
+    """What the robot's strategy is doing now, as text. The past versions call it botstate and phase."""
+    strategy = robot.brain.strategy
+    return getattr(strategy, "state", None) or f"b{strategy.botstate} {strategy.phase}"
 
 
 class Code:
@@ -103,6 +110,8 @@ TOPDOWN_RADIUS = 150.0
 TOP_SPEED = 200.0
 TOP_SPIN = 6.0
 MOTOR_TAU = 0.08
+GRIP_SD = 0.0            # each robot's grip on the carpet differs by this fraction (0 = two robots pushing are always equal)
+GRIP_SLIP = 30.0         # TUNE: cm/s the wheels slip over the carpet before they push with all their grip
 ENC_SCALE_SD = 0.03      # each wheel's encoder distance is off by this fraction (wheel size, carpet), fixed per robot
 ENC_NOISE = 0.01         # BASE_SPEEDs of random noise on each encoder reading
 ENC_SLIP = 0.3           # fraction of the change of speed the wheels make ahead of the robot (spin when speeding up / braking)
@@ -114,12 +123,26 @@ GOAL_WALL_T = 2.0
 OPP_PRESS_SPEED = 100.0
 OPP_SPEED = 60.0
 
-KICK_SPEED = 250.0
+KICK_SPEED = 250.0           # ball speed from a kick of the robot's KICK_PULSE
+BALL_SPIN = False            # True = the ball spins: the dribbler gives it backspin, it slides on the carpet until it rolls
+DRIBBLE_BACKSPIN = 200.0     # TUNE: cm/s the held ball's bottom moves forward (dribbler roller surface speed)
+BALL_SLIDE_MU = 0.3          # TUNE: carpet sliding friction of a spinning / sliding ball
+SLIP_MIN = 3.0               # cm/s of slip below which the ball just rolls
 DRIBBLE_MAX_SPIN = 6.0
 DRIBBLE_MAX_SIDE = 60.0
 DRIBBLE_CATCH_SPEED = 120.0
-NOTCH_REST_Y = cfg.ROBOT_RADIUS + BALL_RADIUS
-NOTCH_HALF_W = 4.0 + BALL_RADIUS
+# Ball capture zone: every robot has a round dent cut into its front, NOTCH_HALF_W to each side at the mouth.
+NOTCH_DEPTH = 1.5            # cm the ball goes in past a straight edge across the mouth (limits: RCJA Open and int 1.5, RCJA Lightweight 3)
+NOTCH_HALF_W = 4.0
+MOUTH_Y = math.sqrt(cfg.ROBOT_RADIUS ** 2 - NOTCH_HALF_W ** 2)      # the mouth's straight edge, cm ahead of the robot centre
+MOUTH_ANGLE = math.asin(NOTCH_HALF_W / cfg.ROBOT_RADIUS)
+NOTCH_R = (NOTCH_HALF_W ** 2 + NOTCH_DEPTH ** 2) / (2 * NOTCH_DEPTH)   # radius of the dent, and its centre ahead of the robot
+NOTCH_Y = MOUTH_Y + NOTCH_R - NOTCH_DEPTH
+CATCH_REACH = cfg.ROBOT_RADIUS + BALL_RADIUS + 0.1   # the dribbler (or kicker) gets a ball that touches the robot's outer circle (0.1 = rounding),
+CATCH_HALF_W = NOTCH_HALF_W + BALL_RADIUS            # up to this far to the side
+PINCH_GAP = 0.3              # cm: two robots both this close to the ball from opposite sides pinch it: it moves with them, no bounce
+NOTCH_REST_Y = MOUTH_Y - NOTCH_DEPTH + BALL_RADIUS                  # centre of a held ball
+assert NOTCH_R > BALL_RADIUS, "the ball does not fit in the dent"
 
 BALL_OUT_DELAY = 0.5
 BALL_PARK = (1e4, 0.0)
@@ -128,6 +151,10 @@ DAMAGED_TIME = 30.0
 KICKOFF_SIDE = 20.0
 PUSHED_TIME = 0.5
 PUSHED_OUT_SPEED = 20.0
+FORCING = True               # referee calls forcing: a robot on the ball driving into an opponent in its penalty box
+FORCE_SPEED = 10.0           # cm/s the robot on the ball drives into the opponent
+FORCE_TIME = 0.5             # s of forcing before it is called (ball to the nearest neutral spot)
+FORCE_GOAL_WINDOW = 1.0      # s: a goal this soon after any forcing is disallowed
 PARK = (1e4, 1e4)
 
 LDR_RING_RADIUS = cfg.LDR_RING_RADIUS
@@ -189,7 +216,7 @@ MIRROR_TH, MIRROR_DIST = mirror_floor_table(MIRROR)
 MIRROR_FPX = (CAM_RES / 2) / math.tan(math.radians(MIRROR_USE_HALF))
 VIEW_MAX = float(MIRROR_DIST[-1])
 EGO_RADIUS = 300.0
-RADIAL = hasattr(_vision_mod, "radial_table")
+RADIAL = hasattr(_vision_mod, "read_mirror_table")
 VIEW_RADIUS = min(VIEW_MAX, EGO_RADIUS) if RADIAL else TOPDOWN_RADIUS
 CAM_SIZE = CAM_RES if RADIAL else int(2 * TOPDOWN_RADIUS * TOPDOWN_PPC)
 OWN_HIDDEN_R = cfg.ROBOT_RADIUS * VIEW_Z / (VIEW_Z - OWN_DECK_HEIGHT)
@@ -272,8 +299,18 @@ def _lift(pts, z):
     return pts * min(VIEW_Z / max(VIEW_Z - z, 1e-3), 40.0)
 
 
-def cylinder_shadow(x, y, r, height):
-    base = _ring(x, y, r)
+def robot_outline(x, y, h, r):
+    """Corner points of a robot seen from above: a circle with the ball capture dent in its front."""
+    a = np.linspace(MOUTH_ANGLE, 2 * math.pi - MOUTH_ANGLE, 36)
+    e = math.asin(NOTCH_HALF_W / NOTCH_R)
+    d = np.linspace(e, -e, 9)
+    px = np.concatenate([-r * np.sin(a), NOTCH_R * np.sin(d)])
+    py = np.concatenate([r * np.cos(a), NOTCH_Y - NOTCH_R * np.cos(d)])
+    c, s = math.cos(h), math.sin(h)
+    return np.stack([x + px * c - py * s, y + px * s + py * c], axis=1)
+
+
+def robot_shadow(base, height):
     return np.vstack([base, _lift(base, height)])
 
 
@@ -309,6 +346,9 @@ def ray_hidden(sim, r, pts, z=0.0, exclude=None, size=0.0):
         s_in, s_out = s_c - half, np.minimum(s_c + half, dist - 1e-3)
         hit = (perp2 < b.r * b.r) & (s_in < s_out) & (s_out > 0)
         ray_z = VIEW_Z - (VIEW_Z - z) * s_out / np.maximum(dist, 1e-6)
+        # a ball in the dent is seen when the line of sight comes in through the mouth
+        nx, ny = bx - NOTCH_Y * math.sin(b.h - r.h), by + NOTCH_Y * math.cos(b.h - r.h)
+        hit &= (np.hypot(pts[:, 0] - nx, pts[:, 1] - ny) > NOTCH_R) | (np.hypot(u[:, 0] * s_in - nx, u[:, 1] * s_in - ny) > NOTCH_R)
         hidden |= hit & (ray_z <= ROBOT_HEIGHT)
     return hidden
 
@@ -386,10 +426,11 @@ class OmniCamera:
             if b is robot:
                 continue
             bx, by = to_robot([b.x, b.y])
+            base = robot_outline(bx, by, b.h - robot.h, b.r)
             colour = ROBOT if b.team == robot.team else THEIR_ROBOT
-            items.append((math.hypot(bx, by) - b.r, colour, cylinder_shadow(bx, by, b.r, ROBOT_HEIGHT)))
+            items.append((math.hypot(bx, by) - b.r, colour, robot_shadow(base, ROBOT_HEIGHT)))
             if colour != ROBOT and THEIR_DARK_BASE > 0:
-                items.append((math.hypot(bx, by) - b.r - 1e-6, ROBOT, cylinder_shadow(bx, by, b.r, THEIR_DARK_BASE)))
+                items.append((math.hypot(bx, by) - b.r - 1e-6, ROBOT, robot_shadow(base, THEIR_DARK_BASE)))
         if ball is not None:
             bx, by = to_robot(ball)
             items.append((math.hypot(bx, by) - BALL_RADIUS, ORANGE, ball_shadow(bx, by)))
@@ -442,7 +483,7 @@ class FieldImage:
         self.white = np.zeros(img.shape[:2], np.uint8)
         thick = max(1, int(round(field.LINE_W * ppc)))
         for a, b in field.black_line_segments():
-            cv2.line(img, self.px(*a), self.px(*b), WALL, max(1, int(round(field.PENALTY_LINE_W * ppc))))
+            cv2.line(img, self.px(*a), self.px(*b), WALL, max(1, int(round(field.BLACK_LINE_W * ppc))))
         for a, b in field.white_line_segments():
             cv2.line(img, self.px(*a), self.px(*b), WHITE, thick)
             cv2.line(self.white, self.px(*a), self.px(*b), 255, thick)
@@ -552,9 +593,6 @@ class SimKicker:
         self.pending = True
         return True
 
-    def close(self):
-        pass
-
 
 class SimPCB:
     def __init__(self):
@@ -570,8 +608,10 @@ class SimPCB:
     def set_brightness(self, value):
         pass
 
-    def retry_ir(self):
-        pass
+
+class SimIRPCB:
+    def __init__(self, pcb):
+        self.snapshot = pcb.ir_snapshot
 
 
 class SimComms:
@@ -615,8 +655,9 @@ class SimBot(Robot):
         self.imu = SimIMU(body)
         self.goal_switch = SimGoalSwitch(body)
         self.motors = SimMotors(hw.DRIBBLER is not None and not (code is CURRENT_CODE and getattr(hw, "NO_DRIBBLER_STRATEGY", False)))
-        self.kicker = None if hw.KICKER_PIN is None else SimKicker(hw.KICK_COOLDOWN)
-        self.pcb = SimPCB()
+        self.kicker = SimKicker(hw.KICK_COOLDOWN) if hw.HAS_KICKER else None
+        self.pcb = SimPCB()        # past versions read the IR sensors from here too
+        self.ir_pcb = SimIRPCB(self.pcb)
         self.comms = SimComms()
         self.vision = SimVision(rv)
         self.attack = "yellow"
@@ -642,6 +683,25 @@ def motors_to_velocity(speeds):
     return my * k, -mx * k, spin
 
 
+def push_share(a, b, nx, ny):
+    """Two robots driving into each other along n (a to b), wheels slipping: the part of the overlap a gives way.
+    Both push with grip * min(slip, GRIP_SLIP), so the one with less grip slips more."""
+    closing = (a.vx - b.vx) * nx + (a.vy - b.vy) * ny
+    if closing <= 0 or a.grip == b.grip:
+        return 0.5
+    weak, strong = min(a.grip, b.grip), max(a.grip, b.grip)
+    slip = closing * strong / (weak + strong)        # of the weaker one
+    if slip > GRIP_SLIP:
+        slip = closing - min(closing / 2, GRIP_SLIP * weak / strong)
+    return slip / closing if a.grip == weak else 1 - slip / closing
+
+
+def reach(b, dx, dy):
+    """How far a robot sticks out from its centre towards (dx, dy): less over the mouth of the dent."""
+    off = abs(wrap_pi(math.atan2(-dx, dy) - b.h))
+    return MOUTH_Y / math.cos(off) if off < MOUTH_ANGLE else b.r
+
+
 class Body:
     def __init__(self, x, y, h, name, colour, team="them"):
         self.team = team
@@ -649,6 +709,7 @@ class Body:
         self.vx = self.vy = self.w = 0.0
         self.prev_v = (0.0, 0.0)
         self.name, self.colour = name, colour
+        self.grip = 1.0
         self.r = cfg.ROBOT_RADIUS
         self.removed_until = None
         self.opp_contact_t = -1e9
@@ -691,6 +752,7 @@ class Sim:
         self.rv, self.fov = make_rv()
         self.cam = OmniCamera()
         self.held_by = None
+        self.contested = False
         self.held_since = 0.0
         self.kicks = 0
         self.events = {}
@@ -740,6 +802,9 @@ class Sim:
         self.loc_err = {r.name: [] for r in self.robots}
         self.rng = np.random.default_rng(seed)
         self.ir_rng = np.random.default_rng(300 + seed)
+        grips = np.random.default_rng(500 + seed).normal(1.0, GRIP_SD, 4)
+        for b, grip in zip(self.robots + self.opponents, grips):
+            b.grip = max(0.3, float(grip))
         self.faults = None
         self.kickoff()
 
@@ -793,6 +858,7 @@ class Sim:
         self.held_by = None
         self.ball_out_since = None
         self.progress = (list(self.ball), self.t)
+        self.force_since, self.force_t = None, -1e9
         for r in self.players:
             r.paused = True
         self.last_restart = self.t + 0.5
@@ -941,17 +1007,18 @@ class Sim:
             for b in bodies[i + 1:]:
                 dx, dy = b.x - a.x, b.y - a.y
                 d = math.hypot(dx, dy)
-                if 1e-6 < d < a.r + b.r:
+                touch = reach(a, dx, dy) + reach(b, -dx, -dy) if 1e-6 < d < a.r + b.r else 0.0
+                if d < touch:
                     if a.team != b.team:
                         a.opp_contact_t = b.opp_contact_t = self.t
-                    push = (a.r + b.r - d) / 2
-                    a.x -= dx / d * push
-                    a.y -= dy / d * push
-                    b.x += dx / d * push
-                    b.y += dy / d * push
+                    push = touch - d
+                    share = push_share(a, b, dx / d, dy / d)
+                    a.x -= dx / d * push * share
+                    a.y -= dy / d * push * share
+                    b.x += dx / d * push * (1 - share)
+                    b.y += dy / d * push * (1 - share)
 
         rest_y = NOTCH_REST_Y
-        notch_x = NOTCH_HALF_W
         order = list(self.players)
         self.rng.shuffle(order)
         catchers = []
@@ -963,14 +1030,20 @@ class Sim:
             side = max(abs(rv[0]), -rv[1])
             r.prev_v = (r.vx, r.vy)
             rx, ry = rotate([self.ball[0] - r.x, self.ball[1] - r.y], -r.h)
-            in_notch = abs(rx) < notch_x and 0 < ry < rest_y + 2.5
+            in_notch = abs(rx) < CATCH_HALF_W and ry > 0 and math.hypot(rx, ry) < CATCH_REACH
             k = r.bot.kicker
             if k is not None and k.pending:
                 k.pending = False
                 r.kick_flash = 0.15
                 if in_notch:
-                    self.ball = [r.x + fwd[0] * rest_y, r.y + fwd[1] * rest_y]
-                    self.ball_v = [r.vx + fwd[0] * KICK_SPEED, r.vy + fwd[1] * KICK_SPEED]
+                    speed = KICK_SPEED
+                    if self.held_by is not r:
+                        self.ball_s = [-r.vx, -r.vy]   # not held: no backspin, it was rolling along with the robot
+                    px, py = fwd[0] * rest_y, fwd[1] * rest_y
+                    self.ball = [r.x + px, r.y + py]
+                    spin = r.w if self.held_by is r else 0.0      # a held ball also swings with the turning robot
+                    self.ball_v = [r.vx - spin * py + fwd[0] * speed, r.vy + spin * px + fwd[1] * speed]
+                    self.spin_ball = self.ball
                     if self.held_by is r:
                         self.release("kicked")
                     self.kicks += 1
@@ -980,7 +1053,7 @@ class Sim:
                     gy = field.ATTACK_GOAL_Y if r.team == "us" else field.OWN_GOAL_Y
                     self.shots.append({"t": self.t, "team": r.team, "x": r.x, "y": r.y, "dist": math.hypot(r.x, r.y - gy),
                                        "keeper": None if keeper is None else (keeper.x, keeper.y),
-                                       "keeper_state": None if keeper is None else keeper.brain.strategy.botstate,
+                                       "keeper_state": None if keeper is None else state_name(keeper),
                                        "since_restart": self.t - self.last_restart, "goal": False})
                     self.log(f"{r.name} KICK")
                     continue
@@ -994,6 +1067,8 @@ class Sim:
                     px, py = fwd[0] * rest_y, fwd[1] * rest_y
                     self.ball = [r.x + px, r.y + py]
                     self.ball_v = [r.vx - r.w * py, r.vy + r.w * px]
+                    self.ball_s = [fwd[0] * DRIBBLE_BACKSPIN - self.ball_v[0], fwd[1] * DRIBBLE_BACKSPIN - self.ball_v[1]]
+                    self.spin_ball = self.ball
             elif self.held_by is None and r.bot.motors.dribbler and in_notch:
                 relv = math.hypot(self.ball_v[0] - r.vx, self.ball_v[1] - r.vy)
                 if relv < DRIBBLE_CATCH_SPEED:
@@ -1001,7 +1076,9 @@ class Sim:
                 else:
                     self.count(f"{r.team} bounced off dribbler")
                     self.count(f"{r.team} bounce speed sum", relv)
-        if catchers and self.held_by is None:
+        if self.contested:
+            self.count("ball between both teams seconds", DT)
+        elif catchers and self.held_by is None:
             if len({r.team for r in catchers}) > 1:
                 self.count("ball squeezed between both teams' dribblers")
             else:
@@ -1010,12 +1087,17 @@ class Sim:
                 self.last_touch = r
                 self.count(f"{r.team} caught")
 
+        self.contested = False
         if self.ball_away_until is not None:
             return
         bx, by = self.ball
         vx, vy = self.ball_v
+        if BALL_SPIN:
+            vx, vy = self.spin_slide(vx, vy)
         decay = math.exp(-BALL_FRICTION * DT)
         vx, vy = vx * decay, vy * decay
+        if BALL_SPIN and self.rolling:
+            self.ball_s = [-vx, -vy]
         if math.hypot(vx, vy) < 1.0:
             vx = vy = 0.0
         bx, by = bx + vx * DT, by + vy * DT
@@ -1032,17 +1114,31 @@ class Sim:
                 vy -= (1 + BALL_BOUNCE) * vn * n[1]
         contact_order = list(bodies)
         self.rng.shuffle(contact_order)
+        pinch = self.pinching(contact_order, *self.ball)
+        self.contested = len({b.team for b in pinch}) > 1      # both teams push on it: nobody has it
+        if self.contested and self.held_by is not None:
+            self.count(f"{self.held_by.team} lost: knocked by opponent")
+            self.release("knocked")
+        if pinch:
+            bx, by = self.ball
+            for _ in range(10):
+                hits = [self.ball_overlap(b, bx, by) or ((0.0, 0.0), 0.0) for b in pinch]
+                bx += sum(n[0] * pen for n, pen in hits) / len(hits)
+                by += sum(n[1] * pen for n, pen in hits) / len(hits)
+            vx = sum(b.vx - b.w * (by - b.y) for b in pinch) / len(pinch)
+            vy = sum(b.vy + b.w * (bx - b.x) for b in pinch) / len(pinch)
+            self.last_touch = pinch[0]
+            contact_order = []
         for b in contact_order:
             if b is self.held_by:
                 continue
-            hit = self.ball_overlap(b, bx, by, rest_y, notch_x)
+            hit = self.ball_overlap(b, bx, by)
             if hit is None:
                 continue
             n, pen = hit
             self.last_touch = b
             if isinstance(b, SimRobot):
-                st = b.brain.strategy
-                self.last_touch_phase = f"b{st.botstate} {st.phase}"
+                self.last_touch_phase = state_name(b)
             if self.held_by is not None and b.team != self.held_by.team:
                 self.count(f"{self.held_by.team} lost: knocked by opponent")
                 self.release("knocked")
@@ -1055,29 +1151,114 @@ class Sim:
                 vx -= (1 + BALL_BOUNCE * 0.5) * rel * n[0]
                 vy -= (1 + BALL_BOUNCE * 0.5) * rel * n[1]
         for b in bodies:
-            hit = self.ball_overlap(b, bx, by, rest_y, notch_x)
+            hit = self.ball_overlap(b, bx, by)
             if hit is not None:
                 n, pen = hit
                 b.x -= n[0] * pen
                 b.y -= n[1] * pen
         self.ball, self.ball_v = [bx, by], [vx, vy]
+        self.spin_ball = self.ball
+
+    def spin_slide(self, vx, vy):
+        """Carpet friction on a spinning ball. ball_s = how fast spin moves the ball's bottom point (cm/s, field frame);
+        the bottom slides at v + s. Friction slows that slide: the ball loses 1 part of it from v for every 2.5
+        parts from s (solid sphere) until the bottom stops sliding and it rolls. Bounces change v but not s, so a
+        ball with backspin that hits a wall is pulled back along its old line."""
+        if getattr(self, "spin_ball", None) is not self.ball:
+            self.ball_s = [-vx, -vy]   # placed by the referee / a reset since the last step: rolling, no spin
+        sx, sy = self.ball_s
+        ex, ey = vx + sx, vy + sy
+        e = math.hypot(ex, ey)
+        self.rolling = e < SLIP_MIN
+        if self.rolling:
+            return vx, vy
+        a = BALL_SLIDE_MU * 981.0 * DT
+        if 3.5 * a >= e:   # stops sliding within this step
+            vx, vy = vx - ex / 3.5, vy - ey / 3.5
+            self.rolling = True
+            return vx, vy
+        ux, uy = ex / e, ey / e
+        self.ball_s = [sx - 2.5 * a * ux, sy - 2.5 * a * uy]
+        return vx - a * ux, vy - a * uy
+
+    def pinching(self, bodies, bx, by):
+        """The robots that have the ball between them, or an empty list."""
+        near = [(b, self.ball_overlap(b, bx, by, BALL_RADIUS + PINCH_GAP)) for b in bodies]
+        near = [(b, hit[0]) for b, hit in near if hit is not None]
+        if any(n[0] * m[0] + n[1] * m[1] < 0 for _, n in near for _, m in near):
+            return [b for b, _ in near]
+        return []
 
     @staticmethod
-    def ball_overlap(b, bx, by, rest_y, notch_x):
+    def ball_overlap(b, bx, by, ball_r=BALL_RADIUS):
+        """How the ball's centre has to move to get out of a robot: (direction, cm), or None when they don't overlap."""
         rx, ry = rotate([bx - b.x, by - b.y], -b.h)
-        if isinstance(b, SimRobot) and abs(rx) < notch_x and ry > 0:
-            if ry >= rest_y:
-                return None
-            return rotate([0.0, 1.0], b.h), rest_y - ry
         d = math.hypot(rx, ry)
-        if d >= b.r + BALL_RADIUS or d < 1e-6:
+        if d >= b.r + ball_r or d < 1e-6:
             return None
-        return rotate([rx / d, ry / d], b.h), b.r + BALL_RADIUS - d
+        if ry <= 0 or abs(math.atan2(rx, ry)) >= MOUTH_ANGLE:
+            return rotate([rx / d, ry / d], b.h), b.r + ball_r - d
+        cx, cy = -rx, NOTCH_Y - ry                    # from the ball to the centre of the dent
+        dc = math.hypot(cx, cy)
+        if cy > 0 and abs(cx) <= dc * NOTCH_HALF_W / NOTCH_R:      # against the inside of the dent
+            pen, n = dc + ball_r - NOTCH_R, (cx / dc, cy / dc)
+        else:                                         # against an edge of the mouth
+            ex, ey = rx - math.copysign(NOTCH_HALF_W, rx), ry - MOUTH_Y
+            de = math.hypot(ex, ey) or 1e-6
+            pen, n = ball_r - de, (ex / de, ey / de)
+        return (rotate(n, b.h), pen) if pen > 0 else None
+
+    def forcing(self):
+        """The robot on the ball driving into an opponent that is partly in its own penalty box and pushing it
+        back (the opponent drives back less hard), or None."""
+        bx, by = self.ball
+        bodies = self.on_field
+        for a in bodies:
+            if self.held_by is not a and math.hypot(a.x - bx, a.y - by) > a.r + BALL_RADIUS + 1.5:
+                continue
+            sgn = 1.0 if a.team == "us" else -1.0
+            for d in bodies:
+                gap = math.hypot(d.x - a.x, d.y - a.y)
+                if d.team == a.team or not 1e-6 < gap < a.r + d.r + 0.5:
+                    continue
+                if abs(d.x) > field.PENALTY_W / 2 + d.r or sgn * d.y < field.ATTACK_GOAL_Y - field.PENALTY_D - d.r:
+                    continue
+                nx, ny = (d.x - a.x) / gap, (d.y - a.y) / gap
+                drive = a.vx * nx + a.vy * ny
+                if drive > FORCE_SPEED and drive + d.vx * nx + d.vy * ny > 0:
+                    return a
+        return None
+
+    def check_forcing(self):
+        """Called every tick: remembers the last forcing and calls it once it has lasted FORCE_TIME."""
+        a = self.forcing() if FORCING and self.ball_away_until is None and self.goal_timer is None else None
+        if a is None:
+            self.force_since = None
+            return
+        who = a.team
+        self.force_t = self.t
+        st = getattr(getattr(a, "brain", None), "strategy", None)
+        self.force_phase = f"{a.name} {state_name(a) if st else '-'}"
+        if self.force_since is None:
+            self.force_since = self.t
+        elif self.t - self.force_since >= FORCE_TIME:
+            self.force_since = None
+            self.count(f"forcing by {who}")
+            self.count(f"forcing in {self.force_phase}")
+            self.place_ball_neutral("forcing")
 
     def bookkeeping(self):
+        self.check_forcing()
         bx, by = self.ball
         in_goal = (abs(bx) < field.GOAL_W / 2 and
                    field.ATTACK_GOAL_Y + BALL_RADIUS < abs(by) < field.GOAL_BACK_Y)
+        if self.goal_timer is None and in_goal and self.t - self.force_t < FORCE_GOAL_WINDOW:
+            self.count(f"goal {'us' if by > 0 else 'them'} disallowed (forcing)")
+            self.count(f"goal disallowed, forcing in {self.force_phase}")
+            self.force_t = -1e9
+            self.place_ball_neutral("goal disallowed (forcing)")
+            bx, by = self.ball
+            in_goal = False
         if self.goal_timer is None and in_goal:
             who = "us" if by > 0 else "them"
             self.score[who] += 1
@@ -1089,8 +1270,8 @@ class Sim:
             if self.t - self.last_kick >= 1.5:
                 keeper = next((g for g in self.players if g.team != who and "goalie" in g.name), None)
                 lt = self.last_touch
-                self.count(f"goal {who} pushed: last touch {lt.name if lt else '-'}, keeper botstate "
-                           f"{keeper.brain.strategy.botstate if keeper else '-'}")
+                self.count(f"goal {who} pushed: last touch {lt.name if lt else '-'}, keeper state "
+                           f"{state_name(keeper) if keeper else '-'}")
                 if lt is not None and lt.team != who:
                     self.count(f"own goal by {lt.name} in {self.last_touch_phase}")
             self.log(f"GOAL for {who}  ({self.score['us']}-{self.score['them']})")
@@ -1441,15 +1622,17 @@ class Viewer:
         for o in s.opponents:
             if o.removed_until is not None:
                 continue
-            cv2.circle(img, P(o.x, o.y), int(o.r * UI_PPC), ROBOT, -1)
-            cv2.circle(img, P(o.x, o.y), int(o.r * UI_PPC), (0, 0, 200), 2)
+            shape = np.array([P(*p) for p in robot_outline(o.x, o.y, o.h, o.r)])
+            cv2.fillPoly(img, [shape], ROBOT)
+            cv2.polylines(img, [shape], True, (0, 0, 200), 2)
         for r in s.robots:
             if r.removed_until is not None:
                 continue
             c = P(r.x, r.y)
             rad = int(r.r * UI_PPC)
-            cv2.circle(img, c, rad, ROBOT, -1)
-            cv2.circle(img, c, rad, r.colour, 2 if r is not sel else 3)
+            shape = np.array([P(*p) for p in robot_outline(r.x, r.y, r.h, r.r)])
+            cv2.fillPoly(img, [shape], ROBOT)
+            cv2.polylines(img, [shape], True, r.colour, 2 if r is not sel else 3)
             tip = P(r.x - 1.3 * r.r * math.sin(r.h), r.y + 1.3 * r.r * math.cos(r.h))
             cv2.line(img, c, tip, r.colour, 2)
             br = r.brain
@@ -1471,7 +1654,7 @@ class Viewer:
                 e = P(pose.x, pose.y)
                 cv2.drawMarker(img, e, r.colour, cv2.MARKER_TILTED_CROSS, 10, 2)
                 cv2.circle(img, e, max(2, int(pose.std * UI_PPC)), r.colour, 1)
-            label = "PAUSED" if r.paused else f"b{br.strategy.botstate} {br.strategy.phase}"
+            label = "PAUSED" if r.paused else state_name(r)
             cv2.putText(img, label, (c[0] + rad + 2, c[1] - rad), cv2.FONT_HERSHEY_PLAIN, 1.0, r.colour, 1)
         cv2.circle(img, P(*s.ball), max(2, int(BALL_RADIUS * UI_PPC)), ORANGE, -1)
         cv2.putText(img, f"t={s.t:5.1f}s  x{self.speed:g}{'' if self.running else '  PAUSED'}   "
@@ -1513,8 +1696,7 @@ class Viewer:
             f"dribbler {'ON' if r.bot.motors.dribbler else 'off'}{' (none)' if not r.bot.motors.has_dribbler else ''}"
             f"  holding {s.held_by is r}  kicker {'none' if r.bot.kicker is None else ('ready' if r.bot.kicker.ready() else 'charging')}",
             f"goals {w.goal_source}  obstacles {len(w.obstacles)}",
-            f"b{r.brain.strategy.botstate} {r.brain.strategy.phase}  line {'ON ' + r.brain.line.source if getattr(r.brain, 'line', None) and r.brain.line.on_line else 'off'}",
-            f"comms {r.bot.comms.my_state.get('command', '-')}",
+            f"{state_name(r)}  line {'ON ' + r.brain.line.source if getattr(r.brain, 'line', None) and r.brain.line.on_line else 'off'}",
             "",
         ] + s.logs + ["", "space pause  . step  1/2 select  p switch", "k kickoff  r kidnap  o/x opp  a opp AI",
                       "n noise  c camera  h particles  +/- speed"]
@@ -1582,7 +1764,7 @@ def headless(sim, seconds):
     while sim.t < seconds:
         sim.step()
         for r in sim.robots:
-            b = r.brain.strategy.botstate
+            b = state_name(r)
             states[r.name][b] = states[r.name].get(b, 0) + 1
     wall = time.perf_counter() - t0
     print(f"simulated {seconds:.0f} s in {wall:.1f} s ({seconds / wall:.1f}x real time)")
@@ -1591,7 +1773,7 @@ def headless(sim, seconds):
     for r in sim.robots:
         e = sim.loc_err[r.name]
         tot = sum(states[r.name].values())
-        share = ", ".join(f"b{k} {100 * v / tot:.0f}%" for k, v in sorted(states[r.name].items()))
+        share = ", ".join(f"{k} {100 * v / tot:.0f}%" for k, v in sorted(states[r.name].items()))
         print(f"{r.name:8s} outs {r.outs}  localisation error mean {np.mean(e) if e else float('nan'):.1f} cm "
               f"max {max(e) if e else float('nan'):.1f} cm  states: {share}")
     if sim.faults is not None:
@@ -1607,7 +1789,7 @@ def main():
     ap.add_argument("--seed", type=int, default=0, help="game seed: with --noise this replays arena.py's game of the "
                                                         "same seed (that side round: our code as 'us')")
     ap.add_argument("--opp", metavar="VERSION", help="opponents run this version of our code (a name from "
-                                                     "past_versions/, e.g. v26 or comp, or a folder) instead of the "
+                                                     "past_versions/, e.g. v4 or ts, or a folder) instead of the "
                                                      "simple AI; 'press' = the simple AI pressing our ball carrier")
     ap.add_argument("--faults", type=float, default=0, metavar="RATE", help="break our robots on purpose (camera "
                     "freezes, comms drops, IMU jumps, crashes, restarts - see faults.py): 1 = default rates, 2 = twice as often")

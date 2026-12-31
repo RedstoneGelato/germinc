@@ -1112,70 +1112,78 @@ class StrikerStrategy:
 
 
 # ==================================== TEAM TS (Serpyne/Nationals) PORT ====================================
-# An approximate port of team TS's 2025 Nationals (Open) robot logic (github.com/Serpyne/Nationals, src/robot.py) as a
-# simulator opponent: re-written for our field coordinates / motion, not their code. Both robots run the same state
-# machine, as theirs did:
-#   Chasing    face up-field (turn towards the ball when it's close and in front), drive along the ball's angle
-#              exaggerated more the closer it is (so it curls round behind it), dribbler on near the front
-#   Shooting   ball held long enough: turn to the attacking goal, drive at it from far, kick when facing it (13 deg)
-#   Stalled    ball at the front and a robot pushing against it: drive forwards hard
-#   Defending  the teammate is chasing and the ball is far (> 50 cm): back up to our goal between ball and goal;
-#              leave it to chase when the ball is close in front or beside / behind; back to chasing after a while
-#   Blind      no ball: back up to our goal, centred
-# Their config.json polynomials (angle mapping, speed damping) aren't public in the README, so those curves are
-# approximated with their published drive_direction_bias() and a plain exaggeration. Their out-of-bounds handling
-# (drive_in_direction(): near a line the outward part of the drive slides along it, slower) is ts_out_of_bounds().
+# A port of team TS's robot logic (github.com/Serpyne/Nationals, branch "latest", src/robot.py + src/config/config.json;
+# they won the 2025 Australian Open nationals) as a simulator opponent: re-written for our field coordinates / motion,
+# not their code. Both robots run the same state machine, as theirs do (one starts in goal):
+#   Chasing    face up-field (or the ball when it's close and in front), drive round behind the ball on their curve
+#   Shooting   ball held 75 ms: turn to the goal, drive at it until 70 cm away, kick once facing it within 13 deg
+#   Stalled    ball in front and a robot right behind it: full speed forwards
+#   Defending  the teammate is chasing and the ball is far (> 50 cm): back between the ball and our goal; once that is
+#              over, chase after 1.25 s or as soon as the ball is close in front or beside / behind
+#   Blind      no ball for 0.2 s: back to the middle in front of our goal
+# Not like theirs: slower for the last 25 cm to the ball (else the simulated dribbler bounces it off), and near a line
+# they slide along it instead of also backing off it.
 
-_BaseGoalie, _BaseStriker = GoalieStrategy, StrikerStrategy
+_BaseGoalie = GoalieStrategy
 
-TS_HOLD_TIME = 0.075        # s with the ball at the front before shooting (their has_ball >= 75 ms)
-TS_DEFEND_BALL = 50.0       # cm: teammate chasing and the ball further than this -> defend
-TS_DEFEND_TIME = 1.25       # s defending before trying to chase again (their goalTicks >= 50)
-TS_BACKING = 30.0           # cm in front of our goal centre when defending (their backingDistance)
-TS_LEAVE_VERTICAL = 28.0    # defending: ball this close (up-field distance) -> go for it
-TS_SHOOT_FAR = 70.0         # shooting: further than this from the goal -> drive at it
-TS_KICK_ANGLE = 13.0        # deg: kick when facing the goal this well
-TS_STALL_DIST = 2 * R + 6   # an opponent's centre this close in front with the ball there = stalled
-
-
-TS_OOB_DIST = 20.0          # their outOfBounds: this close to the line (camera wall rays / goal distance) ...
-TS_OOB_SLOW = 0.4           # ... a drive with a part outwards slides along the line instead, slower
-
-
-def ts_out_of_bounds(me, target, player):
-    """Their drive_in_direction() outOfBounds handling: close to a line, the outward part of the drive is taken
-    out (it slides along the line) and the speed drops - they didn't just shove the ball out over it."""
-    d = [target[0] - me[0], target[1] - me[1]]
-    hx, hy = field.PLAY_W / 2, field.PLAY_L / 2
-    near = False
-    if me[0] > hx - TS_OOB_DIST and d[0] > 0 or me[0] < -hx + TS_OOB_DIST and d[0] < 0:
-        d[0], near = 0.0, True
-    if me[1] > hy - TS_OOB_DIST and d[1] > 0 and abs(me[0]) > field.GOAL_W / 2 or             me[1] < -hy + TS_OOB_DIST and d[1] < 0 and abs(me[0]) > field.GOAL_W / 2:
-        d[1], near = 0.0, True
-    if near and "spd_multi" in player.speed:
-        player.speed = {"spd_multi": player.speed["spd_multi"] * TS_OOB_SLOW}
-    return [me[0] + d[0], me[1] + d[1]]
+# ---- their numbers (cm, degrees, seconds)
+TS_ANGLE_POLY = (3.76559, -0.0628893, 0.00113313, -1.37713e-05, 8.38426e-08, -1.87138e-10)   # x, x^2 .. x^6
+TS_FORWARD_DAMPING, TS_SIDE_DAMPING = 0.1, 0.35
+TS_BACKING = 35.0           # in front of our goal when Defending / Blind (from their code just before the 2025 nationals; the newer code has 62)
+TS_BLIND_TIME = 0.2
+TS_FRONT_ANGLE, TS_FRONT_DIST = 24.0, 16.5      # ball in here = at the front
+TS_HOLD_TIME, TS_HOLD_MAX = 0.075, 0.5
+TS_DRIBBLE_ANGLE, TS_DRIBBLE_DIST = 45.0, 33.0
+TS_SHOOT_RANGE = 70.0
+TS_KICK_ANGLE = 13.0
+TS_STALL_DIST = 16.5        # a robot's edge this close in the ball's direction
+TS_DEFEND_BALL = 50.0
+TS_DEFEND_TIME = 1.25       # their 50 camera frames at 40 fps
+TS_LEAVE_AHEAD, TS_LEAVE_ANGLE = 28.0, 80.0
+TS_STUCK_ANGLE, TS_STUCK_TIME = 120.0, 2.75     # ball behind us this long: go round the other way (their 110 frames)
+TS_OOB_DIST = 30.0          # this close to a line they stop driving outwards
+# ---- ours
+TS_OOB_SLOW = 0.4           # speed while sliding along a line
+TS_CATCH_MULTI = 0.6        # speed with the ball about to touch
 
 
-def _ts_bias(a, d):
-    """Their drive_direction_bias(): squash small angles (go straight at a ball nearly in front), stretch big ones
-    (go round a ball beside / behind), more so the closer the ball (20..50 cm)."""
-    def f(x, B=76.0):
-        return x * (1 - 1 / (1 + abs(x / B) ** 3))
-    mapped = 180.0 * f(a) / f(180.0)
-    t = min(1.0, max(0.0, (50.0 - d) / 30.0))
-    return a + (mapped - a) * t
+def _norm(a):
+    return (a + 180.0) % 360.0 - 180.0
 
 
-def _ts_exaggerate(a, d):
-    """Stand-in for their calculate_final_direction() polynomial: aim further round the ball the closer it is
-    (blend 90..20 cm), so the robot ends up behind it."""
-    mapped = max(-180.0, min(180.0, a * 1.7))
-    t = min(1.0, max(0.0, (90.0 - d) / 70.0))
-    return a + (mapped - a) * t
+def _ramp(x, a, b):
+    return min(1.0, max(0.0, (x - a) / (b - a)))
+
+
+def _turn_part(a, b, t):
+    return _norm(a + _norm(b - a) * t)
+
+
+def ts_drive_angle(a, d):
+    """Their curve round the ball: ball angle a (0 = up the field) and distance d -> angle to drive at."""
+    poly = sum(c * abs(a) ** (i + 1) for i, c in enumerate(TS_ANGLE_POLY))
+    out = _turn_part(a, math.copysign(poly, a), _ramp(d, 90, 20))
+
+    def soften(x):
+        return x * (1 - 1 / (1 + abs(x / 76.0) ** 3))
+    return _turn_part(out, 180.0 * soften(out) / soften(180.0), _ramp(d, 50, 20))
+
+
+def ts_drive_speed(a, d):
+    """Their speed for the ball at angle a, distance d: slower near the ball, full speed when it is behind."""
+    s = 0.8 + 0.2 * _ramp(d, 30, 45)
+    return 1.0 + (s - 1.0) * (0.5 + 0.5 * math.cos(math.radians(a)))
+
+
+def ts_speed_bias(a, d):
+    s = ((1 - TS_FORWARD_DAMPING / (1 + (0.02 * a) ** 4))
+         * (1 - 0.5 * TS_SIDE_DAMPING * (1 - math.cos(math.radians(2 * a)))))
+    return s + (1 - s) * _ramp(d, 25, 50)
 
 
 class TSPlayer:
+    carrier = staticmethod(_BaseGoalie.carrier)      # possession() asks GoalieStrategy for it
+
     def __init__(self, starts_front):
         self.starts_front = starts_front
         self.fallback = StrikerFallback() if starts_front else GoalieFallback()
@@ -1190,117 +1198,133 @@ class TSPlayer:
 
     def reset(self):
         self.fallback.reset()
-        self.state = "Chasing" if self.starts_front else "Defending"
-        self.since = time.monotonic()
-        self.held = 0.0
-        self.last_t = time.monotonic()
+        self.state = self.before_blind = "Chasing" if self.starts_front else "Defending"
+        self.last_t = self.since = time.monotonic()
+        self.held = self.behind = 0.0
+        self.last_ball, self.seen_at = None, -1e9
 
-    carrier = staticmethod(_BaseGoalie.carrier)
-    can_shoot = staticmethod(_BaseGoalie.can_shoot)
-    guard = staticmethod(_BaseGoalie.guard)
-    block_point = staticmethod(_BaseGoalie.block_point)
-
-    def set_state(self, s, now):
-        if s != self.state:
-            self.state, self.since = s, now
+    def set_state(self, state, now):
+        if state != self.state:
+            self.state, self.since = state, now
+            if state in ("Chasing", "Defending"):
+                self.before_blind = state
 
     def update(self, world, compass, mate, line_touches):
         pose = world.pose
         self.kick = False
-        self.command = 0
+        self.speed = {}
         self.possession = possession(world, mate)
         if pose is None or not pose.confident:
-            if isinstance(self.fallback, StrikerFallback):
-                out = self.fallback.update(world, compass, mate.get("bot active") if mate else None, line_touches)
+            mate_on = mate.get("bot active") if mate else None
+            if self.starts_front:
+                out = self.fallback.update(world, compass, mate_on, line_touches)
             else:
-                out = self.fallback.update(world, compass, mate.get("command") if mate else None,
-                                           mate.get("bot active") if mate else None, line_touches)
+                out = self.fallback.update(world, compass, mate.get("command") if mate else None, mate_on, line_touches)
             self.botstate, self.speed, self.phase = 10 + self.fallback.botstate, self.fallback.speed, "fallback"
             self.chasing = self.fallback.botstate in (1, 2)
             return out
         now = time.monotonic()
-        dt, self.last_t = now - self.last_t, now
+        dt, self.last_t = min(now - self.last_t, 0.1), now
         me = (pose.x, pose.y)
-        ball = world.ball_field
-        goal = (0.0, field.OWN_GOAL_Y)
-        attack = (0.0, field.ATTACK_GOAL_Y)
-        mate_on = mate_active(mate)
-        heading, dribbler, self.speed = 0.0, False, {}
-
+        if world.ball_field is not None:
+            self.last_ball, self.seen_at = world.ball_field, now
+        ball = self.last_ball if now - self.seen_at <= TS_BLIND_TIME else None
         if ball is None or ball_out(ball):
-            target = [0.0, goal[1] + TS_BACKING]                 # Blind: back up to our goal, centred
             self.set_state("Blind", now)
-            self.chasing = False
-            self.botstate, self.phase = 0, "Blind"
-            return rel(target, pose), heading, dribbler
-        if self.state == "Blind":
-            self.set_state("Chasing" if self.starts_front or not mate_on else "Defending", now)
-
-        d = dist(me, ball)
-        a = math.degrees(math.atan2(ball[0] - me[0], ball[1] - me[1]))          # ball angle, 0 = up-field, + = right
-        self.held = self.held + dt if world.ball_in_capture else 0.0
-        centres = obstacle_centres(me, world.obstacles_field)
-
-        # ---- role / state changes (theirs: Bluetooth "I'm chasing" -> the other defends when the ball is far)
-        mate_chasing = mate_on and mate.get("chasing")
-        mate_pos = mate.get("pos") if mate_on else None
-        mate_closer = mate_pos is None or dist(mate_pos, ball) < d
-        if self.state == "Chasing" and mate_chasing and d > TS_DEFEND_BALL and mate_closer:
-            self.set_state("Defending", now)
-        if self.state in ("Chasing", "Stalled") and self.held >= TS_HOLD_TIME:
-            self.set_state("Shooting", now)
-        if self.state == "Shooting" and not world.ball_in_capture and now - self.since > 0.2:
-            self.set_state("Chasing", now)
-        stall = (abs(a) <= 30 and d < R + 12
-                 and any(dist(c, me) < TS_STALL_DIST and abs(math.degrees(math.atan2(c[0] - me[0], c[1] - me[1]))) < 40
-                         for c in centres))
-        if stall and self.state in ("Chasing", "Shooting"):
-            self.set_state("Stalled", now)
-        elif not stall and self.state == "Stalled":
-            self.set_state("Shooting" if world.ball_in_capture else "Chasing", now)
-
-        if self.state == "Defending":
-            if not mate_on:
-                self.set_state("Chasing", now)
-            elif now - self.since > TS_DEFEND_TIME and not (mate_chasing and d > TS_DEFEND_BALL and mate_closer):
-                self.set_state("Chasing", now)
-            elif 0 <= ball[1] - me[1] <= TS_LEAVE_VERTICAL or abs(a) > 80:
-                self.set_state("Chasing", now)
-
-        # ---- act
-        if self.state == "Defending":
-            u = unit((ball[0] - goal[0], ball[1] - goal[1]))
-            target = [goal[0] + u[0] * TS_BACKING, max(goal[1] + u[1] * TS_BACKING, goal[1] + R + 3)]
-            self.speed = {"spd_multi": min(1.0, max(0.2, dist(me, target) / 20.0))}
-        elif self.state == "Shooting":
-            dribbler = True
-            heading = heading_for((attack[0] - me[0], attack[1] - me[1]))
-            dg = dist(me, attack)
-            target = [me[0] + (attack[0] - me[0]) / dg * 30, me[1] + (attack[1] - me[1]) / dg * 30] if dg > TS_SHOOT_FAR else list(me)
-            self.speed = {"spd_multi": 0.9}
-            err = abs(math.degrees(math.atan2(math.sin(heading - compass), math.cos(heading - compass))))
-            self.kick = err <= TS_KICK_ANGLE and dg <= TS_SHOOT_FAR + 15
-        elif self.state == "Stalled":
-            dribbler = True
-            target = [me[0] + math.sin(math.radians(a * 0.5)) * 40, me[1] + math.cos(math.radians(a * 0.5)) * 40]
-            self.speed = {"spd_multi": 1.0}
-        else:                                                      # Chasing
-            ang = _ts_bias(_ts_exaggerate(a, d), d)
-            target = [me[0] + math.sin(math.radians(ang)) * 40, me[1] + math.cos(math.radians(ang)) * 40]
-            spd = 0.8 + 0.2 * min(1.0, max(0.0, (d - 30) / 15))
-            if d < 25:
-                spd *= 0.6
-            self.speed = {"spd_multi": spd}
-            if d <= 55 and abs(a) <= 60:                            # close and in front: face it to collect it
-                t = min(1.0, max(0.0, (d - 22) / 28)) * max(0.0, 1 - 1.5 * abs(a) / 90)
-                heading = math.radians(-a) * (1 - t)
-            dribbler = d <= 33 and abs(a) <= 45
-        target = ts_out_of_bounds(me, target, self)
-        target = clamp_in_field(target, FIELD_MARGIN)
+            self.held = self.behind = 0.0
+            target, heading, dribbler = [0.0, field.OWN_GOAL_Y + TS_BACKING], 0.0, False
+        else:
+            target, heading, dribbler = self.play(world, compass, mate, me, ball, now, dt)
         self.chasing = self.state in ("Chasing", "Shooting", "Stalled")
-        self.botstate = {"Chasing": 2, "Shooting": 1, "Stalled": 1, "Defending": 3}.get(self.state, 0)
+        self.botstate = {"Shooting": 1, "Stalled": 1, "Chasing": 2, "Defending": 3}.get(self.state, 0)
         self.phase = self.state
-        return rel(target, pose), heading, dribbler
+        return rel(clamp_in_field(self.off_the_lines(me, target), FIELD_MARGIN), pose), heading, dribbler
+
+    def off_the_lines(self, me, target):
+        """Near a line the outward part of the drive is dropped, so the robot slides along it, slower."""
+        d = [target[0] - me[0], target[1] - me[1]]
+        near = False
+        for i, half in ((0, field.PLAY_W / 2), (1, field.PLAY_L / 2)):
+            if abs(me[i]) > half - TS_OOB_DIST and d[i] * me[i] > 0 and (i == 0 or abs(me[0]) > field.GOAL_W / 2):
+                d[i], near = 0.0, True
+        if near and self.speed:
+            self.speed["spd_multi"] *= TS_OOB_SLOW
+        return [me[0] + d[0], me[1] + d[1]]
+
+    def next_state(self, world, compass, mate, me, ball, a, ra, d, now):
+        face = -math.degrees(compass)
+        stalled = (abs(ra) <= 30 and abs(_norm(face)) <= 45
+                   and any(dist(o, me) - R < TS_STALL_DIST
+                           and abs(_norm(math.degrees(math.atan2(o[0] - me[0], o[1] - me[1])) - face - ra)) < 30
+                           for o in world.opponents))
+        mate_on = mate_active(mate)
+        mate_on_it = mate_on and mate.get("chasing") and d > TS_DEFEND_BALL
+        if stalled:
+            self.set_state("Stalled", now)
+        elif self.state == "Stalled":
+            self.set_state("Chasing", now)
+        elif self.state == "Blind":
+            self.set_state(self.before_blind, now)
+        if self.state == "Defending":
+            if not mate_on_it and (now - self.since > TS_DEFEND_TIME or not mate_on
+                                   or abs(ball[1] - me[1]) <= TS_LEAVE_AHEAD or abs(a) > TS_LEAVE_ANGLE):
+                self.set_state("Chasing", now)
+        elif self.state == "Chasing":
+            if self.held >= TS_HOLD_TIME:
+                self.set_state("Shooting", now)
+            elif mate_on_it:
+                self.set_state("Defending", now)
+        elif self.state == "Shooting" and self.held <= 0.005:
+            self.set_state("Chasing", now)
+
+    def play(self, world, compass, mate, me, ball, now, dt):
+        d = dist(me, ball)
+        a = math.degrees(math.atan2(ball[0] - me[0], ball[1] - me[1]))     # 0 = up the field, + = right
+        ra = _norm(a + math.degrees(compass))                              # the same seen from the robot
+        at_front = abs(ra) <= TS_FRONT_ANGLE and d <= TS_FRONT_DIST
+        self.held = min(TS_HOLD_MAX, self.held + dt) if at_front else max(0.0, self.held - dt)
+        self.next_state(world, compass, mate, me, ball, a, ra, d, now)
+        self.behind = self.behind + dt if self.state == "Chasing" and abs(a) >= TS_STUCK_ANGLE else 0.0
+        dribbler = abs(ra) <= TS_DRIBBLE_ANGLE and d <= TS_DRIBBLE_DIST
+
+        def ahead(angle):
+            return [me[0] + 40 * math.sin(math.radians(angle)), me[1] + 40 * math.cos(math.radians(angle))]
+
+        if self.state == "Shooting":
+            goal = (min(max(me[0], -field.GOAL_W / 2), field.GOAL_W / 2), field.ATTACK_GOAL_Y)
+            heading = heading_for((-me[0], field.ATTACK_GOAL_Y - me[1]))
+            if dist(me, goal) > TS_SHOOT_RANGE:
+                self.speed = {"spd_multi": 0.8}
+                return ahead(-math.degrees(heading)), heading, True
+            self.kick = abs(_norm(math.degrees(heading - compass))) <= TS_KICK_ANGLE
+            self.speed = {"spd_multi": 0.8 if self.kick else 0.3}          # they lunge forward as they kick
+            return ahead(-math.degrees(compass)), heading, True
+        if self.state == "Stalled":
+            self.speed = {"spd_multi": 1.0}
+            return ahead(a - ra / 2), 0.0, dribbler
+        if self.state == "Defending":
+            x = ball[0] * min(1.0, TS_BACKING / max(ball[1] - field.OWN_GOAL_Y, 1.0))
+            target = [x, field.OWN_GOAL_Y + TS_BACKING]
+            self.speed = {"spd_multi": min(1.0, max(0.1, dist(me, target) / 20.0))}
+            return target, 0.0, dribbler
+
+        if abs(compass) > math.pi / 2:                  # facing our own goal
+            if abs(ra) > 90:
+                return list(me), 0.0, dribbler
+            self.speed = {"spd_multi": 0.23 + 0.77 * _ramp(d, 32, 45)}
+            return ahead(a), math.radians(-a), dribbler
+        heading = 0.0
+        if d <= 55 and abs(a) <= 60:
+            heading = math.radians(-a) * (1 - _ramp(d, 22, 50) * max(0.0, 1 - 1.5 * abs(a) / 90))
+        angle, speed = ts_drive_angle(a, d), ts_drive_speed(a, d)
+        if self.behind > TS_STUCK_TIME:
+            angle, speed = -math.copysign(abs(angle), me[0]), speed * 0.67
+        else:
+            speed *= ts_speed_bias(angle, d)
+        if d < 25 and abs(ra) <= TS_DRIBBLE_ANGLE:
+            speed *= TS_CATCH_MULTI
+        self.speed = {"spd_multi": speed}
+        return ahead(angle), heading, dribbler
 
 
 class GoalieStrategy(TSPlayer):

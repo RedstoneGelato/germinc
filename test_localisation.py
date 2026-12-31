@@ -244,8 +244,8 @@ def main():
             time.sleep(0.05)
         imu.zero()
     if args.pcb:
-        from hardware import PCBThread
-        pcb = PCBThread()
+        from hardware import ColourPCBThread
+        pcb = ColourPCBThread()
         pcb.start()
         pcb.set_brightness(cfg.LED_BRIGHTNESS_START)
 

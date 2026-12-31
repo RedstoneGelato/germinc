@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""simulator.py on the international field with the international rules:  python sim_int.py  (same options)."""
+"""simulator.py on the international field with the 2027 international rules:  python sim_int.py  (same options)."""
 import math
 import os
 import sys
@@ -22,18 +22,19 @@ import simulator as S  # noqa: E402
 
 field = field_int
 NO_PROGRESS_TIME = 5.0
-PUSHING_TIME = 0.5
+PUSHING_TIME = 0.0       # s of contact before the referee calls pushing (rule 2.6.3: at once)
+PUSHING_APART = 0.3      # s the robots must be apart before the same contact can be called again
 PUSHER_GAP = 2.0
 PUSHER_OUT_SPEED = 10.0
-PUSH_NEAR = 5.0
 PUSH_GOAL_WINDOW = 0.5
 S.DAMAGED_TIME = 60.0
+S.BALL_SPIN = True   # ball live up to the walls here, so spin off the walls matters
 KICKOFF_CIRCLE_R = 30.0
 KICKOFF_BLOCK = os.environ.get("GERMINC_KICKOFF_BLOCK", "1") == "1"
 
 
 def load_code(folder):
-    import importlib
+    import importlib.util
     folder = S.code_folder(folder)
     names = [k for k in S.CODE_MODULES if k != "field"]
     saved = {k: sys.modules.pop(k) for k in names if k in sys.modules}
@@ -42,6 +43,13 @@ def load_code(folder):
         mods = {}
         for k in names:
             if not os.path.isfile(os.path.join(folder, k + ".py")):
+                continue
+            own_int = os.path.join(folder, "strategy_int.py")
+            if k == "strategy" and os.path.isfile(own_int):      # a past version with its own international strategy
+                spec = importlib.util.spec_from_file_location(k, own_int)
+                mods[k] = sys.modules[k] = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mods[k])
+                mods[k].INT_LEGAL = True
                 continue
             mods[k] = importlib.import_module(k)
             if k == "robot_config":
@@ -53,7 +61,7 @@ def load_code(folder):
         for k in names:
             sys.modules.pop(k, None)
         sys.modules.update(saved)
-    if OPP_LEGAL and "strategy" in mods:
+    if OPP_LEGAL and "strategy" in mods and not getattr(mods["strategy"], "INT_LEGAL", False):
         legal_opponent(mods["strategy"])
     return S.Code(os.path.basename(os.path.normpath(folder)), mods)
 
@@ -69,12 +77,14 @@ def legal_opponent(mod):
         def update(self, world, compass, mate, line_touches, _orig=orig, _goalie=goalie):
             out = _orig(self, world, compass, mate, line_touches)
             if not hasattr(self, "_int_guard"):
-                self._int_guard = SI.BoxGuard(brake=not _goalie)
+                self._int_guard = SI.BoxGuard()
             role = getattr(self, "role", None)
             defending = role == "defender" if role is not None else _goalie
             mate_on = bool(mate) and mate.get("bot active") == 1
-            own = SI.box_limit(partly_ok=defending or not mate_on)
-            return self._int_guard(out, world.pose, {-1: own, 1: SI.box_limit()})
+            own = SI.R - SI.BOX_POKE if defending or not mate_on else -(SI.R + 4.0)
+            way, heading, dribbler = out
+            limits = {-1: own, 1: SI.R - SI.BOX_POKE}
+            return list(self._int_guard.allowed_way(way, world.pose, limits, brake=not _goalie)), heading, dribbler
         update.int_legal = True
         cls.update = update
 
@@ -143,14 +153,33 @@ def push_back_in(self, b, why):
     self.log(f"{b.name} pushed out - put straight back")
 
 
+def _own_corner(sim, b):
+    """Rule 2.8.4: in one of its own corners, off the white lines, facing its own goal. The corner further from the ball."""
+    x, y = field.PLAY_W / 2 - field.LINE_W - b.r - 3, _sgn_of(b.team) * (field.PLAY_L / 2 - field.LINE_W - b.r - 3)
+    others = [o for o in sim.on_field if o is not b]
+    spots = [(sx * (x - back), y) for back in (0.0, 15.0) for sx in (1.0, -1.0)]
+    free = [p for p in spots if all(math.hypot(p[0] - o.x, p[1] - o.y) > b.r + o.r + 2 for o in others)] or spots
+    x, y = max(free[:2], key=lambda p: math.hypot(p[0] - sim.ball[0], p[1] - sim.ball[1]))
+    return x, y, math.atan2(x, _sgn_of(b.team) * field.ATTACK_GOAL_Y - y)
+
+
 def put_back(self, b):
-    x, y = _furthest_spot(self, ignore=b)
+    x, y, h = _own_corner(self, b)
     b.removed_until = None
-    b.place(x, y, math.pi if b.team == "us" else 0.0)
+    b.place(x, y, h)
     if isinstance(b, S.SimRobot):
         b.paused = True
         b.return_at = self.t + 0.5
-    self.log(f"{b.name} back on the field")
+    self.count(f"{b.name} back in its corner")
+    self.log(f"{b.name} back on the field, in its own corner")
+
+
+def return_waiting(self):
+    """Rule 2.8.1: robots whose minute is up come back at the next interruption. True if any did."""
+    waiting = [b for b in self.robots + self.opponents if b.removed_until is not None and self.t >= b.removed_until]
+    for b in waiting:
+        self.put_back(b)
+    return bool(waiting)
 
 
 def place_ball(self, spot, why):
@@ -160,76 +189,61 @@ def place_ball(self, spot, why):
     self.last_restart = self.t
     self.ball_out_since, self.progress = None, (list(spot), self.t)
     self.log(f"ball {why} -> neutral spot ({spot[0]:.0f},{spot[1]:.0f})")
+    return_waiting(self)
 
 
 def multiple_defence(self):
+    """Rule 2.6.2: only in the team's own penalty area."""
     bx, by = self.ball
     for team in ("us", "them"):
-        for sgn in (1.0, -1.0):
-            mine = [b for b in self.on_field if b.team == team and field.partly_in_penalty(b.x, b.y, b.r, sgn)]
-            if len(mine) < 2:
-                continue
-            far = max(mine, key=lambda b: math.hypot(b.x - bx, b.y - by))
-            if self.held_by is far:
-                self.release("multiple defence")
-            x, y = _furthest_spot(self, ignore=far)
-            far.place(x, y)
-            self.count(f"{far.name} moved (multiple defence)")
-            self.log(f"{far.name}: multiple defence - moved to a neutral spot")
+        mine = [b for b in self.on_field if b.team == team and field.partly_in_penalty(b.x, b.y, b.r, _sgn_of(team))]
+        if len(mine) < 2:
+            continue
+        far = max(mine, key=lambda b: math.hypot(b.x - bx, b.y - by))
+        if self.held_by is far:
+            self.release("multiple defence")
+        x, y = _furthest_spot(self, ignore=far)
+        far.place(x, y)
+        self.count(f"{far.name} moved (multiple defence)")
+        self.log(f"{far.name}: multiple defence - moved to a neutral spot")
+        return_waiting(self)
 
 
-def _ball_push(self):
+def _pushed_defender(self):
+    """Rule 2.6.3: robot-robot or robot-ball-robot contact while the defender reaches the pushing line in front of its
+    own goal. Robot-robot contact only counts when one of the two has the ball: the rule text does not say so, but a
+    bump away from the ball should not move it. Returns the defender's team, or None."""
     bx, by = self.ball
-    bodies = self.on_field
 
     def on_ball(c):
-        return self.held_by is c or math.hypot(c.x - bx, c.y - by) < c.r + S.BALL_RADIUS + 1.5
+        return self.held_by is c or math.hypot(c.x - bx, c.y - by) < c.r + S.BALL_RADIUS + 1.0
 
-    for i, a in enumerate(bodies):
-        for b in bodies[i + 1:]:
-            if a.team == b.team or math.hypot(a.x - b.x, a.y - b.y) > a.r + b.r + 0.5:
+    for d in self.on_field:
+        if not field.reaches_pushing_line(d.x, d.y, d.r, _sgn_of(d.team)):
+            continue
+        for a in self.on_field:
+            if a.team == d.team:
                 continue
-            if not (on_ball(a) and on_ball(b)):
-                continue
-            for d in (a, b):
-                sgn = -1.0 if d.team == "us" else 1.0
-                if any(field.partly_in_penalty(c.x, c.y, c.r + PUSH_NEAR, sgn) for c in (a, b)):
-                    return d.team
+            touching = math.hypot(a.x - d.x, a.y - d.y) <= a.r + d.r + 0.5
+            if (on_ball(a) or on_ball(d)) if touching else (on_ball(a) and on_ball(d)):
+                return d.team
     return None
 
 
 def pushing(self):
-    if self.ball_away_until is not None:
+    if self.ball_away_until is not None or self.goal_timer is not None:
         return
-    who = _ball_push(self)
-    if who is not None:
-        self._push_since = None
-        self._ball_push_t = self.t
-        self.count(f"pushing on the ball in {who} area")
-        place_ball(self, _furthest_spot(self), "pushing on the ball")
+    who = _pushed_defender(self)
+    if who is None:
+        if self.t - self._push_t > PUSHING_APART:
+            self._push_since, self._push_called = None, False
         return
-    bx, by = self.ball
-    found = None
-    bodies = self.on_field
-    for i, a in enumerate(bodies):
-        for b in bodies[i + 1:]:
-            if a.team == b.team or math.hypot(a.x - b.x, a.y - b.y) > a.r + b.r + 0.5:
-                continue
-            on_ball = any(self.held_by is c or math.hypot(c.x - bx, c.y - by) < c.r + S.BALL_RADIUS + 1.5
-                          for c in (a, b))
-            if not on_ball:
-                continue
-            for sgn in (1.0, -1.0):
-                if field.partly_in_penalty(a.x, a.y, a.r, sgn) or field.partly_in_penalty(b.x, b.y, b.r, sgn):
-                    found = "us" if sgn < 0 else "them"
-    if found is None:
-        self._push_since = None
-        return
+    self._push_t = self.t
     if self._push_since is None:
         self._push_since = self.t
-    elif self.t - self._push_since >= PUSHING_TIME:
-        self._push_since = None
-        self.count(f"pushing in {found} area")
+    if not self._push_called and self.t - self._push_since >= PUSHING_TIME:
+        self._push_called = True
+        self.count(f"pushing in {who} area")
         place_ball(self, _furthest_spot(self), "pushing")
 
 
@@ -237,9 +251,8 @@ def bookkeeping(self):
     bx, by = self.ball
     in_goal = (abs(bx) < field.GOAL_W / 2 and
                field.ATTACK_GOAL_Y + S.BALL_RADIUS < abs(by) < field.GOAL_BACK_Y)
-    if self.goal_timer is None and in_goal and (self.t - getattr(self, "_ball_push_t", -1e9) < PUSH_GOAL_WINDOW
-                                                or _ball_push(self) is not None):
-        self._ball_push_t = self.t
+    if self.goal_timer is None and in_goal and (self.t - self._push_t < PUSH_GOAL_WINDOW
+                                                or _pushed_defender(self) is not None):
         self.count("goal disallowed (pushing)")
         place_ball(self, _furthest_spot(self), "goal disallowed (pushing)")
         bx, by = self.ball
@@ -262,12 +275,13 @@ def bookkeeping(self):
         if math.hypot(bx - self.progress[0][0], by - self.progress[0][1]) > 5:
             self.progress = ([bx, by], self.t)
         if self.t - self.progress[1] > NO_PROGRESS_TIME:
-            self.count("ball no progress")
-            self.place_ball_neutral("no progress")
+            if return_waiting(self):      # rule 2.7.3: first the waiting robots, then the ball if it is still stuck
+                self.progress = ([bx, by], self.t)
+            else:
+                self.count("ball no progress")
+                self.place_ball_neutral("no progress")
     for b in self.robots + self.opponents:
         if b.removed_until is not None:
-            if self.t >= b.removed_until and self.goal_timer is None:
-                self.put_back(b)
             continue
         why = _out_reason(b)
         if why and not b.was_out:
@@ -295,7 +309,7 @@ _kickoff = S.Sim.kickoff
 
 
 def kickoff(self):
-    self._push_since = None
+    self._push_since, self._push_called, self._push_t = None, False, -1e9
     _kickoff(self)
     for b in self.robots + self.opponents:
         if "goalie" in b.name or not isinstance(b, S.SimRobot):
